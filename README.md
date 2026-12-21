@@ -1,3 +1,20 @@
+# Executive Meeting Rehearsal
+
+Pitch a proposal to Alex, respond to objections and ask for a decision. [Live app](https://hello-nuance.vercel.app/) · [Verification record](TESTING.md)
+
+## Run locally
+
+Use Node.js 24 with npm. From the repository root, enter `hello/` and create a local `.env` there containing `NUANCE_API_KEY=your_key_here`. Replace the placeholder with your own key and unset any conflicting shell variable. Keep the file private.
+
+```sh
+npm ci --include=dev
+npm run dev
+```
+
+Open the localhost URL Vite prints. Keep the default pilot or choose another proposal. Press **Start meeting**, allow microphone access and pitch in English. Use **Move to closing ask** to request a decision, then state your ask aloud. The presenter camera is disabled. Run `npm test` and `npm run build` in the same directory for tests and a typechecked build.
+
+## Original assignment
+
 <!-- Generated from BRIEF.md when the zip was built. The brief page you were sent is the authoritative version; if the two differ, it is right. -->
 
 # Five Minutes with a Stranger
