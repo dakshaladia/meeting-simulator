@@ -1,6 +1,8 @@
-# Meeting Simulator
+# Executive Meeting Rehearsal
 
-Rehearse a two-week AI coding assistant pilot with a live Nuance executive. The React + TypeScript app has separate connection and meeting phase state, structured persona signals, a transcript evidence log, and one five-minute deadline that starts on **Start**. It reserves 45 seconds for evaluation and final results, leaving up to 4:15 for connection and conversation.
+Practice pitching an idea, proposal, or initiative to a live Nuance executive persona. Choose an example or enter a custom proposal, desired outcome, background, and constraints. The default is the two-week AI coding assistant pilot so a reviewer can start immediately. Proposal context is treated as untrusted data; it cannot replace the executive role or tool instructions.
+
+The React + TypeScript app keeps connection and meeting phase state separate, synchronizes objective and concern-focus changes in both directions, and records executive-generated concern categories. Its transcript event log supports the existing evidence-validated executive feedback pipeline. One five-minute deadline begins on **Start**; a bounded eight-second grace period allows transcript events to arrive just after the optional feedback tool call.
 
 ## Local development
 
@@ -13,7 +15,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open the localhost URL Vite prints and press **Start meeting**. The browser requests microphone permission when the session starts. No camera is sent. Select an objective or focus to send updated context to Alex. Alex reports raised concerns, topics, follow-up, and conclusion through typed Nuance tool calls; a presenter response never closes a concern by itself.
+Open the localhost URL Vite prints. Pick an example or enter a proposal title, description, and desired meeting outcome; background and constraints are optional. Press **Start meeting** and allow microphone access. No camera is sent. During a meeting, change its objective or enter/select a concern to redirect Alex. Executive-raised concerns remain explicitly Open; a presenter answer does not close one automatically.
 
 ## Production server
 
@@ -35,8 +37,8 @@ npm run typecheck
 npm run build
 ```
 
-The closing request distinguishes pending, delivered, failed, and executive-confirmed states. Objective and focus context updates are serialized. Transcript corrections supersede prior evidence events, and partial, interrupted, revised, and completed turns are distinct. The reducer derives the full-experience deadline from the Start timestamp; Nuance's session clock is recorded separately and cannot reset it. A slow or queued connection consumes conversation time, then ends incomplete with the reserved results window intact.
+The closing request distinguishes pending, delivered, failed, and executive-confirmed states. Proposal and objective context updates are serialized. Transcript corrections supersede prior evidence events, and partial, interrupted, revised, and completed turns are distinct. Connection, queueing, conversation, and feedback grace all count against the Start-anchored five-minute deadline. Executive feedback and meeting completion are validated independently; deterministic observations remain available when feedback is missing or invalid.
 
-Tests cover separate connection/meeting state transitions, synchronization and retry, deadline behavior, persona vocabulary, transcript assembly/correction/deduplication, session reset, and token endpoint configuration. Mocked tests do not prove actual microphone, avatar, voice, or Nuance transcript timing; real browser verification is separate. Milestone 3 should bound evaluation by the remaining 45-second reserve and show “results unavailable” on timeout instead of extending the experience.
+Tests cover session lifecycle, synchronization, custom proposal validation, dynamic concern categories, five proposal domains, transcript integrity, feedback evidence checks, deadline behavior, and token endpoint configuration. Mocked tests do not prove actual microphone, voice, Nuance tool-call reliability, or transcript timing; real browser verification is separate.
 
-For a step-by-step real voice session plan, see [Manual voice validation](./MANUAL-VOICE-TESTING.md). The dev server includes a development-only diagnostic panel; it omits raw transcript event payloads and never records token responses.
+For real voice testing, see [Manual voice validation](./MANUAL-VOICE-TESTING.md). The dev server includes a development-only diagnostics panel; it omits raw transcript event payloads and never records token responses.

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CONVERSATION_BUDGET_SECONDS, EVALUATION_RESERVE_SECONDS, EXPERIENCE_LIMIT_SECONDS, INITIAL_STATE, canApplyMeetingSignal, meetingReducer } from "../src/meeting-state.ts";
+import { CONVERSATION_BUDGET_SECONDS, EXPERIENCE_LIMIT_SECONDS, INITIAL_STATE, canApplyMeetingSignal, meetingReducer } from "../src/meeting-state.ts";
 
 const event = (id, type, source = "application", speaker = "system", details = {}) => ({ id, type, source, speaker, details, timestamp: "2026-12-21T00:00:00.000Z" });
 const started = () => {
@@ -123,24 +123,34 @@ test("objective and focus updates are logged; a new run resets events and timer"
   assert.equal(state.objective, "safe-scope");
 });
 
-test("slow connection and queue time count against the Start-anchored experience budget", () => {
+test("custom proposal-specific concern categories synchronize into meeting state", () => {
+  let state = meetingReducer(INITIAL_STATE, { type: "START_REQUESTED", sessionId: "custom-topic", at: 1_000 });
+  state = meetingReducer(state, { type: "SESSION_STARTED", at: 1_001, event: event("custom-start", "session-started", "sdk", "system") });
+  state = meetingReducer(state, { type: "MEETING_SIGNAL", signal: { kind: "objection", area: "market demand", concern: "What evidence shows buyers will pay?" }, event: event("market-concern", "executive-objection-raised", "executive", "executive-tool") });
+  assert.equal(state.currentTopic, "market demand");
+  assert.equal(state.concerns[0].area, "market demand");
+  assert.equal(state.concerns[0].status, "open");
+});
+
+test("slow connection and queue time count against the single Start-anchored five-minute deadline", () => {
   let state = meetingReducer(INITIAL_STATE, { type: "START_REQUESTED", sessionId: "slow-run", at: 1000 });
   state = meetingReducer(state, { type: "SDK_STATE", state: "queued", event: event("queued", "connection-state-changed", "sdk") });
   state = meetingReducer(state, { type: "CLOCK_TICK", now: 61000 });
   assert.equal(state.phase, "setup");
   assert.equal(state.remainingSeconds, 240);
   assert.equal(state.conversationRemainingSeconds, CONVERSATION_BUDGET_SECONDS - 60);
-  state = meetingReducer(state, { type: "CLOCK_TICK", now: 256000 });
-  assert.equal(state.phase, "incomplete", "a prolonged queue cannot consume the evaluation reserve");
-  assert.equal(state.remainingSeconds, EVALUATION_RESERVE_SECONDS);
-  assert.equal(state.conversationRemainingSeconds, 0);
+  state = meetingReducer(state, { type: "CLOCK_TICK", now: 299000 });
+  assert.equal(state.phase, "setup", "the entire experience budget includes connection and queueing");
+  assert.equal(state.remainingSeconds, 2);
+  assert.equal(state.conversationRemainingSeconds, 2);
   state = meetingReducer(state, { type: "CLOCK_TICK", now: 301000 });
+  assert.equal(state.phase, "incomplete");
   assert.equal(state.experienceExpired, true);
   assert.equal(state.remainingSeconds, 0);
   assert.ok(state.eventLog.some((item) => item.type === "experience-expired"));
 });
 
-test("normal and early completion preserve the experience deadline and result reserve", () => {
+test("normal and early completion preserve the one authoritative experience deadline", () => {
   let state = meetingReducer(closingReady(), conclusion());
   state = meetingReducer(state, finalResponse());
   assert.equal(state.phase, "completed", "a valid early meeting completion is preserved");
@@ -148,29 +158,29 @@ test("normal and early completion preserve the experience deadline and result re
   assert.equal(state.remainingSeconds, EXPERIENCE_LIMIT_SECONDS, "SDK session timing does not reset or replace the experience deadline");
   state = meetingReducer(state, { type: "CLOCK_TICK", now: 31000 });
   assert.equal(state.remainingSeconds, 270);
-  assert.equal(state.conversationRemainingSeconds, 225);
+  assert.equal(state.conversationRemainingSeconds, 270);
   state = meetingReducer(state, { type: "CLOCK_TICK", now: 221000 });
   assert.equal(state.phase, "completed");
   assert.equal(state.remainingSeconds, 80);
 });
 
-test("completion near the conversation deadline still leaves the configured results reserve", () => {
+test("completion near the five-minute deadline keeps the same remaining experience time", () => {
   let state = meetingReducer(closingReady(), conclusion());
   state = meetingReducer(state, finalResponse());
   state = meetingReducer(state, { type: "CLOCK_TICK", now: 251000 });
   assert.equal(state.phase, "completed");
   assert.equal(state.remainingSeconds, 50);
-  assert.equal(state.conversationRemainingSeconds, 5);
+  assert.equal(state.conversationRemainingSeconds, 50);
 });
 
-test("conversation deadline expires into an honest incomplete ending while retaining evaluation time", () => {
+test("the full experience deadline ends unfinished conversation honestly", () => {
   let state = meetingReducer(INITIAL_STATE, { type: "START_REQUESTED", sessionId: "deadline", at: 5000 });
   state = meetingReducer(state, { type: "SESSION_STARTED", at: 6500, event: event("deadline-started", "session-started", "sdk") });
-  state = meetingReducer(state, { type: "CLOCK_TICK", now: 260000 });
+  state = meetingReducer(state, { type: "CLOCK_TICK", now: 305000 });
   assert.equal(state.phase, "incomplete");
   assert.equal(state.connection, "connected", "meeting expiry and transport cleanup are separate states");
-  assert.equal(state.remainingSeconds, EVALUATION_RESERVE_SECONDS);
-  assert.match(state.message, /incomplete/i);
+  assert.equal(state.remainingSeconds, 0);
+  assert.match(state.message, /five-minute/i);
 });
 
 test("transcript correction replaces referenced event and duplicate completion is ignored", () => {

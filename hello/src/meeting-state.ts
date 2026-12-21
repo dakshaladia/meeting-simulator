@@ -1,15 +1,18 @@
 import type { ConnectionState, MeetingAction, MeetingEvent, MeetingPhase, MeetingSignal, MeetingState } from "./types.ts";
+import { FEEDBACK_GRACE_MS, validateExecutiveFeedback } from "./evaluation.ts";
 
 export const EXPERIENCE_LIMIT_SECONDS = 300;
-export const EVALUATION_RESERVE_SECONDS = 45;
-export const CONVERSATION_BUDGET_SECONDS = EXPERIENCE_LIMIT_SECONDS - EVALUATION_RESERVE_SECONDS;
+export const CONVERSATION_BUDGET_SECONDS = EXPERIENCE_LIMIT_SECONDS;
 export const INITIAL_STATE: MeetingState = {
   connection: "ready",
   sdkState: "idle",
   phase: "setup",
-  objective: "pilot-decision",
-  focus: "productivity",
+  objective: "Decide whether to authorize a tightly scoped two-week pilot.",
+  focus: "",
+  proposalTitle: "Two-week AI coding assistant pilot",
   proposalContext: "A proposed two-week AI coding assistant pilot with a small engineering cohort and explicit quality, security, cost, and success guardrails.",
+  background: "The presenter wants to test productivity claims while protecting code quality and company data.",
+  constraints: "Two weeks; small cohort; security approval and measurable stop/go criteria.",
   currentTopic: null,
   concerns: [],
   turns: [],
@@ -30,8 +33,12 @@ export const INITIAL_STATE: MeetingState = {
   closingSync: "idle",
   closingRequestId: null,
   conclusionPending: false,
+  feedback: {
+    status: "not-requested", assessment: null, candidate: null, deadlineAt: null, limitation: null,
+    metrics: { receivedAt: null, validatedAt: null, latencyMs: null, submittedEvidenceCount: 0, matchedEvidenceCount: 0, evidenceMatchRate: null, fallbackReason: null },
+  },
   endReason: null,
-  message: "Ready to rehearse a two-week AI coding assistant pilot.",
+  message: "Ready to rehearse your proposal.",
 };
 
 const allowed: Record<MeetingPhase, ReadonlySet<MeetingPhase>> = {
@@ -53,12 +60,69 @@ function appendEvent(state: MeetingState, event: MeetingEvent): MeetingState {
   return { ...state, eventLog: [...state.eventLog, event], eventIds: [...state.eventIds, event.id] };
 }
 
+function applyFeedbackCandidate(state: MeetingState, candidate: unknown, receivedAt: number, now = receivedAt): MeetingState {
+  const deadlineAt = Math.min(receivedAt + FEEDBACK_GRACE_MS, state.experienceDeadlineAt ?? Number.POSITIVE_INFINITY);
+  const result = validateExecutiveFeedback(candidate, state, now >= deadlineAt);
+  const final = result.status !== "pending";
+  const completionEvent = state.eventLog.find((event) => event.type === "meeting-completed");
+  const latencyMs = final && completionEvent ? Math.max(0, now - Date.parse(completionEvent.timestamp)) : null;
+  const feedback = {
+    status: result.status,
+    assessment: result.assessment,
+    candidate: result.status === "pending" ? candidate : null,
+    deadlineAt: final ? null : deadlineAt,
+    limitation: result.limitation,
+    metrics: {
+      receivedAt: state.feedback.metrics.receivedAt ?? receivedAt,
+      validatedAt: final ? now : null,
+      latencyMs,
+      submittedEvidenceCount: result.submittedEvidenceCount,
+      matchedEvidenceCount: result.matchedEvidenceCount,
+      evidenceMatchRate: result.submittedEvidenceCount ? result.matchedEvidenceCount / result.submittedEvidenceCount : null,
+      fallbackReason: final && result.status !== "available" ? result.limitation : null,
+    },
+  } as const;
+  return { ...state, feedback };
+}
+
+function refreshPendingFeedback(state: MeetingState, now: number): MeetingState {
+  if (state.feedback.status !== "pending") return state;
+  const updated = applyFeedbackCandidate(state, state.feedback.candidate, state.feedback.metrics.receivedAt ?? now, now);
+  if (now < (state.feedback.deadlineAt ?? 0) && updated.feedback.status === "pending") return { ...updated, feedback: { ...updated.feedback, deadlineAt: state.feedback.deadlineAt } };
+  if (updated.feedback.status === "pending") return expireFeedback(updated, now);
+  return updated;
+}
+
+function expireFeedback(state: MeetingState, at: number): MeetingState {
+  if (state.feedback.status !== "pending") return state;
+  const updated = applyFeedbackCandidate(state, state.feedback.candidate, state.feedback.metrics.receivedAt ?? at, at);
+  const status = updated.feedback.assessment ? "partial" : "unavailable";
+  const limitation = updated.feedback.assessment
+    ? "Feedback collection timed out. Only sections supported by the available transcript are shown."
+    : "Executive feedback did not arrive or could not be matched to the transcript before the feedback window ended.";
+  const event: MeetingEvent = {
+    id: `${state.sessionId ?? "session"}:feedback-expired`, timestamp: new Date(at).toISOString(), speaker: "system", source: "application",
+    type: "executive-feedback-expired", details: { matchedEvidenceCount: updated.feedback.metrics.matchedEvidenceCount, submittedEvidenceCount: updated.feedback.metrics.submittedEvidenceCount },
+  };
+  return appendEvent({ ...updated, feedback: { ...updated.feedback, status, candidate: null, deadlineAt: null, limitation, metrics: { ...updated.feedback.metrics, validatedAt: at, fallbackReason: limitation } } }, event);
+}
+
+function unavailableFeedback(state: MeetingState, limitation: string): MeetingState {
+  if (state.feedback.status !== "not-requested") return state;
+  return { ...state, feedback: { ...state.feedback, status: "unavailable", limitation, metrics: { ...state.feedback.metrics, fallbackReason: limitation } } };
+}
+
 function completeMeeting(state: MeetingState, signalEventId: string, finalTurnId: string, timestamp: string): MeetingState {
   const event: MeetingEvent = {
     id: `${signalEventId}:meeting-completed`, timestamp, speaker: "system", source: "application",
     type: "meeting-completed", details: { conclusionSignalEventId: signalEventId, finalTurnId },
   };
-  return appendEvent({ ...state, phase: "completed", conclusionPending: false, message: "Meeting complete. The executive gave a closing response." }, event);
+  const completed = appendEvent({ ...state, phase: "completed", conclusionPending: false, message: "Meeting complete. The executive gave a closing response." }, event);
+  const feedback = completed.feedback.metrics.validatedAt === null ? completed.feedback : {
+    ...completed.feedback,
+    metrics: { ...completed.feedback.metrics, latencyMs: Math.max(0, completed.feedback.metrics.validatedAt - Date.parse(timestamp)) },
+  };
+  return refreshPendingFeedback({ ...completed, feedback }, Date.parse(timestamp));
 }
 
 export function canApplyMeetingSignal(state: MeetingState, signal: MeetingSignal): boolean {
@@ -77,13 +141,17 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
         ...INITIAL_STATE,
         objective: state.objective,
         focus: state.focus,
+        proposalTitle: state.proposalTitle,
+        proposalContext: state.proposalContext,
+        background: state.background,
+        constraints: state.constraints,
         phase: "setup",
         connection: "connecting",
         sdkState: "connecting",
         sessionId: action.sessionId,
         experienceStartedAt: action.at,
         experienceDeadlineAt: action.at + EXPERIENCE_LIMIT_SECONDS * 1000,
-        conversationDeadlineAt: action.at + CONVERSATION_BUDGET_SECONDS * 1000,
+        conversationDeadlineAt: action.at + EXPERIENCE_LIMIT_SECONDS * 1000,
         message: "Connecting to the executive…",
       };
     }
@@ -100,15 +168,22 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
       } else if (connection === "queued") updated.message = "Waiting for conversation capacity… You can end this attempt and retry later.";
       else if (connection === "connecting") updated.message = "Connecting to the executive…";
       else if (connection === "connected" && state.phase === "setup") updated.message = "Connected. Waiting for the executive to begin…";
+      if ((connection === "failed" || connection === "disconnected") && updated.phase === "incomplete") {
+        updated = updated.feedback.status === "pending"
+          ? expireFeedback(updated, action.event ? Date.parse(action.event.timestamp) : Date.now())
+          : unavailableFeedback(updated, "The connection ended before the executive returned structured feedback.");
+      }
       return updated;
     }
     case "SESSION_STARTED": {
       if (state.phase !== "setup") return state;
-      const updated = appendEvent({ ...state, phase: "initial-pitch", connection: "connected", sdkState: "connected", message: "Initial pitch. Make your case for the two-week pilot." }, action.event);
+      const updated = appendEvent({ ...state, phase: "initial-pitch", connection: "connected", sdkState: "connected", message: "Initial pitch. Make your case for the proposal." }, action.event);
       return updated;
     }
     case "OBJECTIVE_CHANGED":
       return appendEvent({ ...state, objective: action.objective }, action.event);
+    case "PROPOSAL_CHANGED":
+      return appendEvent({ ...state, proposalTitle: action.title, proposalContext: action.description, objective: action.objective, background: action.background, constraints: action.constraints }, action.event);
     case "FOCUS_CHANGED":
       return appendEvent({ ...state, focus: action.focus }, action.event);
     case "TURN_PARTIAL":
@@ -141,7 +216,7 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
           if (conclusion) updated = completeMeeting(updated, conclusion.id, action.turn.id, action.event.timestamp);
         }
       }
-      return updated;
+      return refreshPendingFeedback(updated, Date.parse(action.event.timestamp));
     }
     case "MEETING_SIGNAL": {
       if (state.eventIds.includes(action.event.id) || !canApplyMeetingSignal(state, action.signal)) return state;
@@ -161,6 +236,14 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
       }
       return { ...updated, conclusionPending: true, message: "The executive has signalled a conclusion; waiting for its completed, uninterrupted final response." };
     }
+    case "FEEDBACK_RECEIVED": {
+      if (state.feedback.status !== "not-requested" || state.phase === "setup" || state.connection === "disconnected" || state.connection === "failed") return state;
+      const eventState = appendEvent(state, action.event);
+      const withCandidate = { ...eventState, feedback: { ...state.feedback, metrics: { ...state.feedback.metrics, receivedAt: action.at } } };
+      return applyFeedbackCandidate(withCandidate, action.candidate, action.at);
+    }
+    case "FEEDBACK_GRACE_EXPIRED":
+      return expireFeedback(state, action.at);
     case "CLOSING_REQUESTED":
       if (!canApplyMeetingSignal(state, { kind: "closing" }) || (state.closingSync !== "idle" && state.closingSync !== "failed")) return state;
       return appendEvent({ ...state, closingSync: "sending", closingRequestId: action.requestId, message: "Sending the request to Alex…" }, action.event);
@@ -185,8 +268,10 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
       const conversationRemainingSeconds = Math.max(0, Math.ceil((state.conversationDeadlineAt - action.now) / 1000));
       let updated: MeetingState = { ...state, elapsedSeconds, remainingSeconds, conversationRemainingSeconds };
       if (conversationRemainingSeconds === 0 && !["completed", "incomplete"].includes(state.phase)) {
-        updated = { ...updated, phase: "incomplete", conclusionPending: false, message: `Conversation time ended. This meeting is incomplete; ${EVALUATION_RESERVE_SECONDS} seconds remain for final results.` };
+        updated = { ...updated, phase: "incomplete", conclusionPending: false, message: "The five-minute experience ended before a valid conclusion. This meeting is incomplete." };
+        updated = unavailableFeedback(updated, "The five-minute experience ended before the executive returned structured feedback.");
       }
+      updated = refreshPendingFeedback(updated, action.now);
       if (remainingSeconds === 0) {
         const expiredEvent: MeetingEvent = {
           id: `${state.sessionId ?? "session"}:experience-expired`, timestamp: new Date(action.now).toISOString(), speaker: "system", source: "application", type: "experience-expired", details: { phase: updated.phase },
@@ -197,8 +282,10 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
     }
     case "SESSION_ENDED": {
       let updated = appendEvent({ ...state, connection: "disconnected", sdkState: "disconnected", endReason: action.reason, activeTurn: null }, action.event);
-      if (state.phase === "completed") return { ...updated, message: "Meeting complete. Session ended." };
+      if (state.phase === "completed") return { ...expireFeedback(updated, Date.parse(action.event.timestamp)), message: "Meeting complete. Session ended." };
       updated = phase(updated, "incomplete");
+      if (updated.feedback.status === "pending") updated = expireFeedback(updated, Date.parse(action.event.timestamp));
+      else if (updated.feedback.status === "not-requested") updated = unavailableFeedback(updated, "The meeting ended before the executive returned structured feedback.");
       return { ...updated, conclusionPending: false, message: `Meeting ended (${action.reason ?? "user ended"}). This run is incomplete; no successful outcome is recorded.` };
     }
     case "SET_MESSAGE": return { ...appendEvent(state, action.event ?? {
@@ -209,7 +296,8 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
         id: `${state.sessionId ?? "session"}:error:${state.eventLog.length}`, timestamp: new Date().toISOString(), speaker: "system", source: "application", type: "session-error", text: action.message, details: {},
       });
       if (updated.phase !== "completed") updated = phase(updated, "incomplete");
-      return { ...updated, message: action.message };
+      if (updated.feedback.status === "pending") updated = expireFeedback(updated, action.event ? Date.parse(action.event.timestamp) : Date.now());
+      return { ...unavailableFeedback(updated, "The live session failed before the executive returned structured feedback."), message: action.message };
     }
   }
 }

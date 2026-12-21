@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { ConversationManager } from "./conversation.ts";
 import { completedTranscriptCount } from "./transcript.ts";
-import { CONVERSATION_BUDGET_SECONDS, EVALUATION_RESERVE_SECONDS, EXPERIENCE_LIMIT_SECONDS, INITIAL_STATE, meetingReducer } from "./meeting-state.ts";
-import type { DiagnosticEntry, MeetingObjective, MeetingPhase, ObjectionArea } from "./types.ts";
+import { EXPERIENCE_LIMIT_SECONDS, INITIAL_STATE, meetingReducer } from "./meeting-state.ts";
+import type { DiagnosticEntry, MeetingPhase } from "./types.ts";
+import Debrief from "./Debrief.tsx";
+import { MAX_BACKGROUND_LENGTH, MAX_CONSTRAINTS_LENGTH, MAX_OBJECTIVE_LENGTH, MAX_PROPOSAL_DESCRIPTION, MAX_PROPOSAL_TITLE, MEETING_SCENARIOS, validateProposalInput } from "./scenarios.ts";
 
-const focusLabels: Record<ObjectionArea, string> = { productivity: "Productivity", quality: "Code quality", security: "Security", cost: "Cost", "success-criteria": "Success criteria" };
-const objectiveLabels: Record<MeetingObjective, string> = { "pilot-decision": "Decide whether to authorize the pilot", "safe-scope": "Agree a safe, limited pilot scope", "success-measure": "Agree measurable success criteria" };
 const phaseLabels: Record<MeetingPhase, string> = {
   setup: "Setup", "initial-pitch": "Initial pitch", "executive-objections": "Executive objections",
   "follow-up-discussion": "Follow-up discussion", "closing-ask": "Closing ask", completed: "Completed", incomplete: "Incomplete",
 };
 const connectionLabels = { ready: "Ready", connecting: "Connecting", queued: "Waiting for capacity", connected: "Connected", disconnected: "Disconnected", failed: "Connection failed" };
+const commitSha = import.meta.env.VITE_COMMIT_SHA || "not set";
 
 function clock(seconds: number): string {
   const safe = Math.max(0, seconds);
@@ -19,6 +20,9 @@ function clock(seconds: number): string {
 
 export default function App() {
   const [state, dispatch] = useReducer(meetingReducer, INITIAL_STATE);
+  const [scenarioId, setScenarioId] = useState("coding-pilot");
+  const [proposalDraft, setProposalDraft] = useState(() => ({ title: INITIAL_STATE.proposalTitle, description: INITIAL_STATE.proposalContext, objective: INITIAL_STATE.objective, background: INITIAL_STATE.background, constraints: INITIAL_STATE.constraints }));
+  const [setupError, setSetupError] = useState<string | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticEntry[]>([]);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -60,10 +64,10 @@ export default function App() {
   }, [manager, state.phase, state.connection, state.conversationRemainingSeconds]);
   useEffect(() => { void manager.updateTimeBudget(state.conversationRemainingSeconds); }, [manager, state.conversationRemainingSeconds]);
   useEffect(() => {
-    if (state.phase === "completed" && ["connected", "connecting", "queued"].includes(state.connection)) {
+    if (state.phase === "completed" && state.feedback.status !== "pending" && ["connected", "connecting", "queued"].includes(state.connection)) {
       void manager.end();
     }
-  }, [manager, state.phase, state.connection]);
+  }, [manager, state.phase, state.connection, state.feedback.status]);
 
   const videoRef = useCallback((element: HTMLVideoElement | null) => {
     videoElement.current = element;
@@ -74,7 +78,7 @@ export default function App() {
     manager.setMediaElements(videoElement.current, element);
   }, [manager]);
 
-  const setFocus = (focus: ObjectionArea) => {
+  const setFocus = (focus: string) => {
     const sequence = ++contextSyncSequence.current;
     void manager.changeFocus(focus).then((synced) => {
       if (!synced && sequence === contextSyncSequence.current && stateRef.current.connection === "connected") {
@@ -82,13 +86,27 @@ export default function App() {
       }
     });
   };
-  const setObjective = (objective: MeetingObjective) => {
+  const setObjective = (objective: string) => {
     const sequence = ++contextSyncSequence.current;
     void manager.changeObjective(objective).then((synced) => {
       if (!synced && sequence === contextSyncSequence.current && stateRef.current.connection === "connected") {
         dispatch({ type: "SET_MESSAGE", message: "Objective changed on screen, but its update did not reach the executive. Try changing it again." });
       }
     });
+  };
+  const startMeeting = () => {
+    const issue = validateProposalInput(proposalDraft);
+    if (issue) { setSetupError(issue); return; }
+    setSetupError(null);
+    void manager.start(proposalDraft);
+  };
+  const updateDraft = (key: keyof typeof proposalDraft, value: string) => setProposalDraft((current) => ({ ...current, [key]: value }));
+  const chooseScenario = (id: string) => {
+    const selected = MEETING_SCENARIOS.find((item) => item.id === id);
+    if (!selected) return;
+    setScenarioId(id);
+    setProposalDraft({ title: selected.title, description: selected.description, objective: selected.objective, background: selected.background, constraints: selected.constraints });
+    setSetupError(null);
   };
 
   const remaining = state.experienceStartedAt === null ? EXPERIENCE_LIMIT_SECONDS : state.remainingSeconds;
@@ -99,9 +117,9 @@ export default function App() {
   return (
     <main className="page-shell">
       <header className="page-header">
-        <div><p className="eyebrow">Five-minute experience · {Math.floor(CONVERSATION_BUDGET_SECONDS / 60)}:{String(CONVERSATION_BUDGET_SECONDS % 60).padStart(2, "0")} conversation / {String(EVALUATION_RESERVE_SECONDS).padStart(2, "0")}s results reserve</p><h1>Two-week AI coding assistant pilot</h1>
-          <p className="intro">Pitch a limited engineering pilot to Alex, a busy executive. The discussion follows your evidence and the concerns Alex actually raises.</p></div>
-        <div className="timer" aria-label={`${clock(state.elapsedSeconds)} elapsed, ${clock(remaining)} experience time remaining`}><span>Experience remaining</span><strong>{clock(remaining)}</strong><small>{clock(state.elapsedSeconds)} elapsed · {state.phase === "completed" || state.phase === "incomplete" ? `results reserve ${clock(remaining)}` : `conversation ${clock(state.conversationRemainingSeconds)}`}</small></div>
+        <div><p className="eyebrow">Five-minute meeting rehearsal · feedback grace period up to 8 seconds</p><h1>Executive Meeting Rehearsal</h1>
+          <p className="intro">Practice any proposal with Alex, a busy executive. The discussion and feedback adapt to your objective and the concerns raised.</p></div>
+        <div className="timer" aria-label={`${clock(state.elapsedSeconds)} elapsed, ${clock(remaining)} experience time remaining`}><span>Experience remaining</span><strong>{clock(remaining)}</strong><small>{clock(state.elapsedSeconds)} elapsed · {state.phase === "completed" || state.phase === "incomplete" ? "debrief" : `conversation ${clock(state.conversationRemainingSeconds)}`}</small></div>
       </header>
 
       <div className="meeting-grid">
@@ -109,7 +127,7 @@ export default function App() {
           <div className="video-frame"><video ref={videoRef} className="avatar" autoPlay playsInline aria-label="Alex, executive persona" /><span className={`connection-badge connection-${state.connection}`}><i />{connectionLabels[state.connection]}</span></div>
           <audio ref={audioRef} autoPlay />
           <div className="controls">
-            <button type="button" onClick={() => void manager.start()} disabled={active || state.phase === "closing-ask"}>
+            <button type="button" onClick={startMeeting} disabled={active || state.phase === "closing-ask"}>
               {state.phase === "setup" ? "Start meeting" : "Start a new meeting"}
             </button>
             <button type="button" className="secondary" onClick={() => void manager.requestClosing()} disabled={!canClose}>
@@ -123,31 +141,50 @@ export default function App() {
 
         <aside className="side-stack">
           <section className="card setup-card">
-            <h2>Meeting objective</h2>
-            <label htmlFor="objective">What do you want from this meeting?</label>
-            <select id="objective" value={state.objective} onChange={(event) => setObjective(event.target.value as MeetingObjective)} disabled={state.phase === "completed" || state.phase === "incomplete"}>
-              {(Object.keys(objectiveLabels) as MeetingObjective[]).map((objective) => <option key={objective} value={objective}>{objectiveLabels[objective]}</option>)}
-            </select>
-            <p className="proposal"><strong>Proposal context</strong><br />{state.proposalContext}</p>
-            <label htmlFor="focus">Ask Alex to examine next</label>
-            <select id="focus" value={state.focus} onChange={(event) => setFocus(event.target.value as ObjectionArea)} disabled={state.phase === "completed" || state.phase === "incomplete"}>
-              {(Object.keys(focusLabels) as ObjectionArea[]).map((focus) => <option key={focus} value={focus}>{focusLabels[focus]}</option>)}
-            </select>
+            <h2>Meeting setup</h2>
+            <details className="proposal-setup" open={!active}>
+              <summary>{active ? `Proposal: ${state.proposalTitle}` : "Choose an example or configure your proposal"}</summary>
+              <label htmlFor="scenario">Example scenario</label>
+              <select id="scenario" value={scenarioId} onChange={(event) => chooseScenario(event.target.value)} disabled={active}>
+                {MEETING_SCENARIOS.map((scenario) => <option key={scenario.id} value={scenario.id}>{scenario.label}</option>)}
+              </select>
+              <label htmlFor="proposal-title">Proposal title</label>
+              <input id="proposal-title" value={proposalDraft.title} maxLength={MAX_PROPOSAL_TITLE} onChange={(event) => updateDraft("title", event.target.value)} disabled={active} />
+              <label htmlFor="proposal-description">Proposal description</label>
+              <textarea id="proposal-description" value={proposalDraft.description} maxLength={MAX_PROPOSAL_DESCRIPTION} rows={3} onChange={(event) => updateDraft("description", event.target.value)} disabled={active} />
+              <label htmlFor="objective">Desired meeting outcome</label>
+              <textarea id="objective" value={proposalDraft.objective} maxLength={MAX_OBJECTIVE_LENGTH} rows={2} onChange={(event) => updateDraft("objective", event.target.value)} disabled={active} />
+              <details><summary>Optional context and constraints</summary>
+                <label htmlFor="background">Background</label>
+                <textarea id="background" value={proposalDraft.background} maxLength={MAX_BACKGROUND_LENGTH} rows={2} onChange={(event) => updateDraft("background", event.target.value)} disabled={active} />
+                <label htmlFor="constraints">Constraints</label>
+                <textarea id="constraints" value={proposalDraft.constraints} maxLength={MAX_CONSTRAINTS_LENGTH} rows={2} onChange={(event) => updateDraft("constraints", event.target.value)} disabled={active} />
+              </details>
+              {setupError && <p className="feedback-limitation" role="alert">{setupError}</p>}
+            </details>
+            {active && <div className="live-context">
+              <label htmlFor="live-objective">Current meeting objective</label>
+              <input id="live-objective" value={state.objective} onChange={(event) => { updateDraft("objective", event.target.value); setObjective(event.target.value); }} maxLength={MAX_OBJECTIVE_LENGTH} disabled={state.phase === "completed" || state.phase === "incomplete"} />
+              <label htmlFor="focus">Concern to examine next</label>
+              <input id="focus" value={state.focus} onChange={(event) => setFocus(event.target.value)} maxLength={80} disabled={state.phase === "completed" || state.phase === "incomplete"} placeholder="For example: customer adoption" />
+            </div>}
           </section>
           <section className="card concern-card">
             <div className="section-heading"><h2>Executive concerns</h2><span>{state.concerns.length} raised</span></div>
             {state.concerns.length ? <ul className="concern-list">{state.concerns.map((concern) => <li key={concern.id}>
-              <div><strong>{focusLabels[concern.area]}</strong><span className="open-tag">Open</span></div><p>{concern.concern}</p><small>Raised by Alex · remains open</small>
+              <div><strong>{concern.area}</strong><span className="open-tag">Open</span></div><p>{concern.concern}</p><button type="button" className="quiet concern-focus" onClick={() => setFocus(concern.area)} disabled={!active}>Redirect to this concern</button><small>Raised by Alex · remains open</small>
             </li>)}</ul> : <p className="empty">Alex has not raised a concern yet. Concerns stay open until the executive explicitly changes that state.</p>}
-            {state.currentTopic && <p className="current-topic">Current discussion: <strong>{focusLabels[state.currentTopic]}</strong></p>}
+            {state.currentTopic && <p className="current-topic">Current discussion: <strong>{state.currentTopic}</strong></p>}
           </section>
         </aside>
       </div>
 
+      {(state.phase === "completed" || state.phase === "incomplete") && <Debrief state={state} />}
+
       <section className="card transcript-card" aria-label="Conversation transcript">
         <div className="section-heading"><h2>Live transcript</h2><span>{completedTurnCount} completed · {state.turns.length - completedTurnCount} interrupted/revised/unfinished</span></div>
         {state.activeTurn?.text && <p className={`turn turn-${state.activeTurn.speaker} partial`}><strong>{state.activeTurn.speaker === "assistant" ? "Alex" : "You"}</strong>: {state.activeTurn.text} <small>Listening…</small></p>}
-        {state.turns.length ? <div className="transcript">{state.turns.map((turn) => <p key={turn.id} className={`turn turn-${turn.speaker}`}>
+        {state.turns.length ? <div className="transcript">{state.turns.map((turn) => <p id={`transcript-${encodeURIComponent(turn.id)}`} key={turn.id} className={`turn turn-${turn.speaker}`}>
           <strong>{turn.speaker === "assistant" ? "Alex" : "You"}</strong>{turn.status !== "completed" ? ` (${turn.status})` : ""}: {turn.text}
         </p>)}</div> : !state.activeTurn?.text && <p className="empty">Completed transcript turns will appear here. Partial speech is shown separately and is not treated as a completed turn.</p>}
       </section>
@@ -171,6 +208,7 @@ export default function App() {
           {entry.details && Object.keys(entry.details).length > 0 && <small className="event-details">{JSON.stringify(entry.details)}</small>}
         </li>)}</ol>
       </details>}
+      <footer className="build-footer">Build · VITE_COMMIT_SHA <code>{commitSha}</code></footer>
     </main>
   );
 }

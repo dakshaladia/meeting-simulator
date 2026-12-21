@@ -1,7 +1,6 @@
-import type { MeetingObjective, ObjectionArea } from "./types.ts";
+import type { MeetingState } from "./types.ts";
 
-export const FOCUS: Record<ObjectionArea, string>;
 export const EXECUTIVE_PROMPT: string;
-export function focusContext(focus: ObjectionArea): string;
-export const OBJECTIVES: Record<MeetingObjective, string>;
-export function objectiveContext(objective: MeetingObjective): string;
+export function focusContext(focus: string): string;
+export function objectiveContext(objective: string): string;
+export function proposalContextMessage(proposal: { title: string; description: string; objective: string; background: string; constraints: string }): string;

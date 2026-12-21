@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, MediaAccessError } from "@nuancelabs/js-sdk";
-import { ConversationManager, friendlyError } from "../src/conversation.ts";
+import { ConversationManager, TOOL_CALL_END_TIMEOUT_MS, friendlyError } from "../src/conversation.ts";
 import { INITIAL_STATE, meetingReducer } from "../src/meeting-state.ts";
 
 function fakeFactory(instances) {
@@ -42,7 +42,7 @@ test("app changes sync to persona and structured persona tools update meeting st
 
   assert.equal(await manager.changeObjective("safe-scope"), true);
   assert.equal(await manager.changeFocus("security"), true);
-  assert.ok(instances[0].calls.some((call) => call.kind === "instructions" && call.content.includes("safe, limited pilot scope")));
+  assert.ok(instances[0].calls.some((call) => call.kind === "instructions" && call.content.includes('"safe-scope"')));
   assert.ok(instances[0].calls.some((call) => call.kind === "instructions" && call.content.includes("security")));
 
   await instances[0].toolHandler({ callId: "tool-objection-1", name: "raise_executive_objection", arguments: { area: "security", concern: "The code handling policy is unclear" } });
@@ -78,6 +78,30 @@ test("app changes sync to persona and structured persona tools update meeting st
   assert.equal(instances.length, 2);
   assert.equal(state.phase, "initial-pitch");
   assert.equal(state.eventLog.some((event) => event.type === "executive-objection-raised"), false, "new run has a clean event log");
+  manager.dispose();
+});
+
+test("custom proposal context is synchronized at Start and persona concerns use arbitrary categories", async () => {
+  let state = INITIAL_STATE;
+  const instances = [];
+  const manager = new ConversationManager((action) => { state = meetingReducer(state, action); }, () => state, fakeFactory(instances));
+  manager.activate();
+  const proposal = {
+    title: "Library evening access",
+    description: "Open an existing room for evening study sessions.",
+    objective: "Approve a small access and demand validation phase.",
+    background: "Students requested a quiet place after classes.",
+    constraints: "Use current staff and cap the initial budget.",
+  };
+  await manager.start(proposal);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.proposalTitle, proposal.title);
+  assert.equal(state.proposalContext, proposal.description);
+  assert.ok(instances[0].calls.some((call) => call.kind === "thinking" && call.content.includes('"desiredOutcome":"Approve a small access and demand validation phase."')));
+  assert.ok(instances[0].calls.some((call) => call?.type === "response.create" && call.response.instructions.includes("Library evening access")));
+  await instances[0].toolHandler({ callId: "custom-topic", name: "raise_executive_objection", arguments: { area: "community demand", concern: "How many residents need evening access?" } });
+  assert.equal(state.concerns[0].area, "community demand");
+  assert.equal(state.concerns[0].status, "open");
   manager.dispose();
 });
 
@@ -269,7 +293,7 @@ test("rapid objective and focus changes are sent in call order and finish on the
   assert.equal(await objective, true);
   assert.equal(await focus, true);
   assert.equal(sends.length, 2);
-  assert.match(sends[0], /safe, limited pilot scope/);
+  assert.match(sends[0], /"safe-scope"/);
   assert.match(sends[1], /security/);
   assert.equal(state.objective, "safe-scope");
   assert.equal(state.focus, "security");
@@ -301,5 +325,48 @@ test("completion defers disconnect until the final conclusion tool is acknowledg
   await toolCall;
   assert.ok(instances[0].calls.includes("disconnect"));
   assert.equal(state.connection, "disconnected");
+  manager.dispose();
+});
+
+test("feedback tool can arrive before final transcript and does not change conclusion validity", async () => {
+  let state = INITIAL_STATE;
+  const instances = [];
+  const manager = new ConversationManager((action) => { state = meetingReducer(state, action); }, () => state, fakeFactory(instances));
+  manager.activate();
+  await manager.start();
+  await manager.requestClosing();
+  await instances[0].toolHandler({ callId: "feedback-close-phase", name: "request_closing_ask", arguments: {} });
+  instances[0].interfaceEvents[0](userTurn("Approve a limited two-week pilot and return with measured results.", "presenter-close"));
+  const draft = { overallImpression: { text: "The request is bounded.", evidence: [{ speaker: "presenter", quote: "Approve a limited two-week pilot" }] } };
+  await instances[0].toolHandler({ callId: "conclusion-with-feedback", name: "record_meeting_conclusion", arguments: { takeaway: "A scoped proposal was made.", executive_feedback: draft } });
+  assert.equal(state.feedback.status, "partial");
+  assert.equal(state.phase, "closing-ask", "feedback arrival does not stand in for completed executive audio");
+  instances[0].interfaceEvents[0]({ type: "session.output_transcript.delta", delta: "I can support a scoped review." });
+  instances[0].interfaceEvents[0]({ type: "session.output_audio.done", reason: "completed", event_id: "feedback-final-audio" });
+  assert.equal(state.phase, "completed");
+  assert.equal(state.feedback.status, "partial");
+  assert.equal(state.feedback.assessment.overallImpression.evidence[0].turnId, state.turns.find((entry) => entry.text.startsWith("Approve a limited")).id);
+  assert.ok(state.eventLog.some((entry) => entry.id === state.feedback.assessment.overallImpression.evidence[0].eventId));
+  manager.dispose();
+});
+
+test("a stuck tool acknowledgement cannot prevent bounded disconnect", async () => {
+  let state = INITIAL_STATE;
+  const instances = [];
+  const manager = new ConversationManager((action) => { state = meetingReducer(state, action); }, () => state, fakeFactory(instances));
+  manager.activate();
+  await manager.start();
+  let leavePending;
+  instances[0].sendToolResult = (callId, result) => {
+    instances[0].calls.push({ callId, result });
+    return new Promise((resolve) => { leavePending = resolve; });
+  };
+  void instances[0].toolHandler({ callId: "stuck-tool", name: "begin_follow_up_discussion", arguments: {} });
+  assert.equal(state.phase, "follow-up-discussion");
+  void manager.end();
+  await new Promise((resolve) => setTimeout(resolve, TOOL_CALL_END_TIMEOUT_MS + 100));
+  assert.ok(instances[0].calls.includes("disconnect"));
+  assert.equal(state.connection, "disconnected");
+  leavePending?.();
   manager.dispose();
 });
