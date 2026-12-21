@@ -1,6 +1,8 @@
 import type { ConnectionState, MeetingAction, MeetingEvent, MeetingPhase, MeetingSignal, MeetingState } from "./types.ts";
 
-export const MEETING_LIMIT_SECONDS = 255;
+export const EXPERIENCE_LIMIT_SECONDS = 300;
+export const EVALUATION_RESERVE_SECONDS = 45;
+export const CONVERSATION_BUDGET_SECONDS = EXPERIENCE_LIMIT_SECONDS - EVALUATION_RESERVE_SECONDS;
 export const INITIAL_STATE: MeetingState = {
   connection: "ready",
   sdkState: "idle",
@@ -15,12 +17,18 @@ export const INITIAL_STATE: MeetingState = {
   eventLog: [],
   eventIds: [],
   sessionId: null,
-  startedAt: null,
+  experienceStartedAt: null,
+  experienceDeadlineAt: null,
+  conversationDeadlineAt: null,
   elapsedSeconds: 0,
-  remainingSeconds: MEETING_LIMIT_SECONDS,
-  remainingAnchorSeconds: MEETING_LIMIT_SECONDS,
-  remainingAnchorAt: null,
+  remainingSeconds: EXPERIENCE_LIMIT_SECONDS,
+  conversationRemainingSeconds: CONVERSATION_BUDGET_SECONDS,
+  sdkSecondsRemaining: null,
+  experienceExpired: false,
   closingUserTurnCount: 0,
+  closingAssistantTurnId: null,
+  closingSync: "idle",
+  closingRequestId: null,
   conclusionPending: false,
   endReason: null,
   message: "Ready to rehearse a two-week AI coding assistant pilot.",
@@ -45,9 +53,17 @@ function appendEvent(state: MeetingState, event: MeetingEvent): MeetingState {
   return { ...state, eventLog: [...state.eventLog, event], eventIds: [...state.eventIds, event.id] };
 }
 
+function completeMeeting(state: MeetingState, signalEventId: string, finalTurnId: string, timestamp: string): MeetingState {
+  const event: MeetingEvent = {
+    id: `${signalEventId}:meeting-completed`, timestamp, speaker: "system", source: "application",
+    type: "meeting-completed", details: { conclusionSignalEventId: signalEventId, finalTurnId },
+  };
+  return appendEvent({ ...state, phase: "completed", conclusionPending: false, message: "Meeting complete. The executive gave a closing response." }, event);
+}
+
 export function canApplyMeetingSignal(state: MeetingState, signal: MeetingSignal): boolean {
   if (state.phase === "completed" || state.phase === "incomplete" || state.phase === "setup") return false;
-  if (signal.kind === "conclusion") return state.phase === "closing-ask" && state.closingUserTurnCount > 0 && signal.takeaway.trim().length > 0;
+  if (signal.kind === "conclusion") return state.phase === "closing-ask" && state.closingUserTurnCount > 0 && !state.conclusionPending && !state.eventLog.some((event) => event.type === "conclusion-signalled") && signal.takeaway.trim().length > 0;
   if (signal.kind === "closing") return ["initial-pitch", "executive-objections", "follow-up-discussion", "closing-ask"].includes(state.phase);
   if (signal.kind === "follow-up") return ["initial-pitch", "executive-objections", "follow-up-discussion"].includes(state.phase);
   return ["initial-pitch", "executive-objections", "follow-up-discussion"].includes(state.phase);
@@ -55,7 +71,7 @@ export function canApplyMeetingSignal(state: MeetingState, signal: MeetingSignal
 
 export function meetingReducer(state: MeetingState, action: MeetingAction): MeetingState {
   switch (action.type) {
-    case "START_REQUESTED":
+    case "START_REQUESTED": {
       if (state.phase !== "setup" && state.phase !== "completed" && state.phase !== "incomplete") return state;
       return {
         ...INITIAL_STATE,
@@ -65,8 +81,12 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
         connection: "connecting",
         sdkState: "connecting",
         sessionId: action.sessionId,
+        experienceStartedAt: action.at,
+        experienceDeadlineAt: action.at + EXPERIENCE_LIMIT_SECONDS * 1000,
+        conversationDeadlineAt: action.at + CONVERSATION_BUDGET_SECONDS * 1000,
         message: "Connecting to the executive…",
       };
+    }
     case "SDK_STATE": {
       const connection: ConnectionState = action.state === "idle" ? "ready" : action.state;
       let updated = { ...state, sdkState: action.state, connection };
@@ -84,7 +104,7 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
     }
     case "SESSION_STARTED": {
       if (state.phase !== "setup") return state;
-      const updated = appendEvent({ ...state, phase: "initial-pitch", startedAt: action.at, connection: "connected", sdkState: "connected", remainingSeconds: MEETING_LIMIT_SECONDS, remainingAnchorSeconds: MEETING_LIMIT_SECONDS, remainingAnchorAt: action.at, message: "Initial pitch. Make your case for the two-week pilot." }, action.event);
+      const updated = appendEvent({ ...state, phase: "initial-pitch", connection: "connected", sdkState: "connected", message: "Initial pitch. Make your case for the two-week pilot." }, action.event);
       return updated;
     }
     case "OBJECTIVE_CHANGED":
@@ -92,23 +112,34 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
     case "FOCUS_CHANGED":
       return appendEvent({ ...state, focus: action.focus }, action.event);
     case "TURN_PARTIAL":
-      return { ...state, activeTurn: action.turn };
+      return { ...state, activeTurn: action.turn, ...(action.turn.speaker === "assistant" && state.phase === "closing-ask" ? { closingAssistantTurnId: null } : {}) };
+    case "CLEAR_PARTIAL":
+      return state.activeTurn === null ? state : { ...state, activeTurn: null };
     case "TURN_COMPLETED": {
       if (state.eventIds.includes(action.event.id)) return state;
       let turns = [...state.turns];
+      let eventLog = state.eventLog;
       const replaced = action.turn.replacesEventId ? turns.findIndex((turn) => turn.id === action.turn.replacesEventId) : -1;
-      if (replaced >= 0) turns[replaced] = action.turn;
-      else if (!turns.some((turn) => turn.id === action.turn.id)) turns.push(action.turn);
-      let updated = appendEvent({ ...state, turns, activeTurn: null }, action.event);
-      if (action.turn.speaker === "user" && updated.phase === "closing-ask") {
-        updated = { ...updated, closingUserTurnCount: 1 };
+      if (replaced >= 0) {
+        const priorTurn = turns[replaced];
+        turns[replaced] = action.turn;
+        eventLog = eventLog.map((event) => event.type === "transcript-turn-completed" && event.details.turnId === priorTurn.id
+          ? { ...event, details: { ...event.details, supersededByTurnId: action.turn.id } }
+          : event);
       }
-      if (action.turn.speaker === "assistant" && action.turn.completed && !action.turn.interrupted && updated.conclusionPending && updated.phase === "closing-ask") {
-        const completeEvent: MeetingEvent = {
-          id: `${action.event.id}:meeting-completed`, timestamp: action.event.timestamp, speaker: "system", source: "application",
-          type: "meeting-completed", details: { conclusionSignalEventId: updated.eventLog.find((event) => event.type === "conclusion-signalled")?.id ?? null, finalTurnId: action.turn.id },
-        };
-        updated = appendEvent({ ...updated, phase: "completed", conclusionPending: false, message: "Meeting complete. The executive gave a closing response." }, completeEvent);
+      else if (!turns.some((turn) => turn.id === action.turn.id)) turns.push(action.turn);
+      const activeTurn = action.turn.replacesEventId && state.activeTurn?.speaker === action.turn.speaker ? state.activeTurn : null;
+      let updated = appendEvent({ ...state, turns, eventLog, activeTurn }, action.event);
+      if (action.turn.speaker === "user" && !action.turn.replacesEventId && updated.phase === "closing-ask") {
+        updated = { ...updated, closingUserTurnCount: 1, closingAssistantTurnId: null };
+      }
+      if (action.turn.speaker === "assistant" && updated.phase === "closing-ask") {
+        const isValidClosingResponse = action.turn.completed && !action.turn.interrupted;
+        updated = { ...updated, closingAssistantTurnId: isValidClosingResponse ? action.turn.id : null };
+        if (isValidClosingResponse && updated.conclusionPending) {
+          const conclusion = updated.eventLog.find((event) => event.type === "conclusion-signalled");
+          if (conclusion) updated = completeMeeting(updated, conclusion.id, action.turn.id, action.event.timestamp);
+        }
       }
       return updated;
     }
@@ -123,23 +154,46 @@ export function meetingReducer(state: MeetingState, action: MeetingAction): Meet
       }
       if (signal.kind === "topic") return { ...updated, currentTopic: signal.topic, message: `Discussion topic: ${signal.topic}. Executive concerns remain open until explicitly concluded.` };
       if (signal.kind === "follow-up") return { ...phase(updated, "follow-up-discussion"), message: "Follow-up discussion. The executive is probing the pitch and its evidence." };
-      if (signal.kind === "closing") return { ...phase(updated, "closing-ask"), message: "Closing ask. State the decision or next step you want." };
-      return { ...updated, conclusionPending: true, message: "The executive has signalled a conclusion and is giving its final response." };
+      if (signal.kind === "closing") return { ...phase(updated, "closing-ask"), closingSync: "confirmed", message: "Alex confirmed the closing discussion. State the decision or next step you want." };
+      const conclusion = updated.eventLog.find((event) => event.id === action.event.id);
+      if (updated.closingAssistantTurnId !== null && conclusion) {
+        return completeMeeting(updated, conclusion.id, updated.closingAssistantTurnId, action.event.timestamp);
+      }
+      return { ...updated, conclusionPending: true, message: "The executive has signalled a conclusion; waiting for its completed, uninterrupted final response." };
     }
-    case "REQUEST_CLOSING": {
-      if (!canApplyMeetingSignal(state, { kind: "closing" })) return state;
-      return { ...phase(appendEvent(state, action.event), "closing-ask"), closingUserTurnCount: 0, conclusionPending: false, message: "Closing ask. State the decision or next step you want." };
+    case "CLOSING_REQUESTED":
+      if (!canApplyMeetingSignal(state, { kind: "closing" }) || (state.closingSync !== "idle" && state.closingSync !== "failed")) return state;
+      return appendEvent({ ...state, closingSync: "sending", closingRequestId: action.requestId, message: "Sending the request to Alex…" }, action.event);
+    case "CLOSING_SYNC_SUCCEEDED": {
+      if (state.closingRequestId !== action.requestId) return state;
+      if (state.closingSync === "confirmed") return appendEvent(state, action.event);
+      if (state.closingSync !== "sending") return state;
+      return appendEvent({ ...state, closingSync: "delivered", message: "Request delivered. Waiting for Alex to confirm the closing discussion." }, action.event);
+    }
+    case "CLOSING_SYNC_FAILED": {
+      if (state.closingRequestId !== action.requestId || state.closingSync !== "sending") return state;
+      return appendEvent({ ...state, closingSync: "failed", message: action.message }, action.event);
     }
     case "TIME_REMAINING": {
-      const seconds = Math.max(0, Math.min(MEETING_LIMIT_SECONDS, Math.floor(action.seconds)));
-      const updated = { ...state, remainingSeconds: seconds, remainingAnchorSeconds: seconds, remainingAnchorAt: action.at };
+      const updated = { ...state, sdkSecondsRemaining: Math.max(0, Math.floor(action.seconds)) };
       return action.event ? appendEvent(updated, action.event) : updated;
     }
     case "CLOCK_TICK": {
-      if (state.startedAt === null || ["completed", "incomplete", "setup"].includes(state.phase)) return state;
-      const elapsedSeconds = Math.min(MEETING_LIMIT_SECONDS, Math.max(0, Math.floor((action.now - state.startedAt) / 1000)));
-      const anchorRemaining = state.remainingAnchorAt === null ? MEETING_LIMIT_SECONDS : state.remainingAnchorSeconds - Math.floor((action.now - state.remainingAnchorAt) / 1000);
-      return { ...state, elapsedSeconds, remainingSeconds: Math.max(0, Math.min(MEETING_LIMIT_SECONDS - elapsedSeconds, anchorRemaining)) };
+      if (state.experienceStartedAt === null || state.experienceExpired || state.experienceDeadlineAt === null || state.conversationDeadlineAt === null) return state;
+      const elapsedSeconds = Math.min(EXPERIENCE_LIMIT_SECONDS, Math.max(0, Math.floor((action.now - state.experienceStartedAt) / 1000)));
+      const remainingSeconds = Math.max(0, Math.ceil((state.experienceDeadlineAt - action.now) / 1000));
+      const conversationRemainingSeconds = Math.max(0, Math.ceil((state.conversationDeadlineAt - action.now) / 1000));
+      let updated: MeetingState = { ...state, elapsedSeconds, remainingSeconds, conversationRemainingSeconds };
+      if (conversationRemainingSeconds === 0 && !["completed", "incomplete"].includes(state.phase)) {
+        updated = { ...updated, phase: "incomplete", conclusionPending: false, message: `Conversation time ended. This meeting is incomplete; ${EVALUATION_RESERVE_SECONDS} seconds remain for final results.` };
+      }
+      if (remainingSeconds === 0) {
+        const expiredEvent: MeetingEvent = {
+          id: `${state.sessionId ?? "session"}:experience-expired`, timestamp: new Date(action.now).toISOString(), speaker: "system", source: "application", type: "experience-expired", details: { phase: updated.phase },
+        };
+        updated = appendEvent({ ...updated, experienceExpired: true, message: updated.phase === "completed" ? "The five-minute experience has ended. Meeting complete." : "The five-minute experience has ended. The meeting is incomplete; final results are unavailable." }, expiredEvent);
+      }
+      return updated;
     }
     case "SESSION_ENDED": {
       let updated = appendEvent({ ...state, connection: "disconnected", sdkState: "disconnected", endReason: action.reason, activeTurn: null }, action.event);

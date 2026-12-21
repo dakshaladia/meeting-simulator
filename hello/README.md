@@ -1,6 +1,6 @@
 # Meeting Simulator
 
-Rehearse a two-week AI coding assistant pilot with a live Nuance executive. The React + TypeScript app has separate connection and meeting phase state, a structured executive signal channel, an event log, open concerns, a meeting objective, and a 4:15 session cap that leaves time for the later debrief.
+Rehearse a two-week AI coding assistant pilot with a live Nuance executive. The React + TypeScript app has separate connection and meeting phase state, structured persona signals, a transcript evidence log, and one five-minute deadline that starts on **Start**. It reserves 45 seconds for evaluation and final results, leaving up to 4:15 for connection and conversation.
 
 ## Local development
 
@@ -35,6 +35,8 @@ npm run typecheck
 npm run build
 ```
 
-Tests cover separate connection/meeting state transitions, structured tool handling, transcript assembly and correction, duplicate event handling, session reset, remaining-time tracking, and token endpoint configuration. Mocked tests do not prove actual microphone, avatar, or voice behavior; real browser verification is separate.
+The closing request distinguishes pending, delivered, failed, and executive-confirmed states. Objective and focus context updates are serialized. Transcript corrections supersede prior evidence events, and partial, interrupted, revised, and completed turns are distinct. The reducer derives the full-experience deadline from the Start timestamp; Nuance's session clock is recorded separately and cannot reset it. A slow or queued connection consumes conversation time, then ends incomplete with the reserved results window intact.
+
+Tests cover separate connection/meeting state transitions, synchronization and retry, deadline behavior, persona vocabulary, transcript assembly/correction/deduplication, session reset, and token endpoint configuration. Mocked tests do not prove actual microphone, avatar, voice, or Nuance transcript timing; real browser verification is separate. Milestone 3 should bound evaluation by the remaining 45-second reserve and show “results unavailable” on timeout instead of extending the experience.
 
 For a step-by-step real voice session plan, see [Manual voice validation](./MANUAL-VOICE-TESTING.md). The dev server includes a development-only diagnostic panel; it omits raw transcript event payloads and never records token responses.

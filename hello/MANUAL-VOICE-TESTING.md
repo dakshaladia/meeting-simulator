@@ -2,6 +2,8 @@
 
 This guide validates the real Nuance voice experience. Automated tests use mocked SDK events and do not establish that microphone capture, live audio, persona adaptation, or transcript delivery works.
 
+The five-minute experience clock starts at **Start**, including token acquisition, connection, and capacity queueing. Up to 4:15 is available for connection and conversation; the final 45 seconds are held for evaluation/final results. A slow or queued start reduces conversation time rather than extending the deadline.
+
 ## Start locally
 
 From the repository root:
@@ -76,7 +78,7 @@ If Alex begins a long response, interrupt naturally with a concise clarification
 
 Then choose **Move to closing ask** and say: “Please approve four engineers for two weeks, with a spend cap of [your confirmed amount], security approval before access, and a review on [date]. If those guardrails are acceptable, can we start?” Do not invent a real amount or approval if you do not have one; state that it is pending if needed.
 
-**Expected behavior:** Alex should challenge an unconfirmed cost or vague measurement, recognize the bounded design if adequately supported, and request or respond to a specific decision/next step. The app should enter **Closing ask** when the control is used, but should not mark the meeting Completed merely because the control was pressed. Completion requires a presenter turn in the closing phase, a structured conclusion signal, and a completed non-interrupted executive response after that signal. If any is missing, end remains Incomplete.
+**Expected behavior:** Alex should challenge an unconfirmed cost or vague measurement, recognize the bounded design if adequately supported, and request or respond to a specific decision/next step. The button first reports request delivery; the app enters **Closing ask** only when Alex confirms it through `request_closing_ask`. Completion requires a presenter turn in the confirmed closing phase, a structured conclusion signal, and a completed non-interrupted executive response. Those final two events may arrive in either order. If any is missing, end remains Incomplete.
 
 **Expected app/tool evidence:** `raise_executive_objection` may identify `cost` or `success-criteria`; `begin_follow_up_discussion` and/or `set_discussion_topic` may occur. The button sends an outbound closing instruction; the executive may call `request_closing_ask` if it independently asks to close. A final `record_meeting_conclusion` should be followed by Alex’s completed transcript turn before the app reaches Completed. Interruption should not itself end the session; if the SDK emits an interrupted completion, it should be marked interrupted and must not satisfy the final-response rule.
 
@@ -100,10 +102,12 @@ The diagnostic panel is local-development-only (`import.meta.env.DEV`). It recor
 - [ ] Interrupt Alex while it is speaking. Confirm the session remains connected and any emitted interruption is not falsely marked as a completed final conclusion.
 - [ ] Change objective and focus during the meeting. Confirm immediate UI/event-log changes, one corresponding outbound context entry each, and a relevant adaptive response from Alex.
 - [ ] Confirm executive concerns and current topic update only when supported by structured tool calls; user answers do not silently close concerns.
-- [ ] Use **Move to closing ask**, state a specific ask, and verify the app does not complete before Alex’s final completed response and conclusion signal.
+- [ ] Use **Move to closing ask** and verify Sending → Delivered → Alex confirmed. A failed send leaves the phase unchanged and exposes Retry.
+- [ ] State a specific ask and verify the app does not complete before Alex’s final completed response and conclusion signal, in either event order.
 - [ ] End early in another run. Confirm the phase is Incomplete, not Completed.
 - [ ] Start a new meeting. Confirm prior transcript/concerns/events are cleared, chosen objective/focus are retained, and a new session/token request occurs.
 - [ ] Check that the session time limit ends the run as Incomplete if the valid completion conditions were not met.
+- [ ] Confirm connection/queue time uses the same clock, the conversation stops with 45 seconds reserved, and the overall timer reaches 00:00 at five minutes.
 - [ ] Check browser Console for errors and confirm no credential or token value appears in diagnostics or the app UI.
 
 ## Report results

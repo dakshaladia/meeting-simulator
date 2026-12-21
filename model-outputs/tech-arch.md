@@ -2,7 +2,7 @@
 
 ## Product goal and boundaries
 
-The app lets one presenter rehearse a two-week AI coding assistant pilot pitch with a busy executive. The executive is concise, skeptical but fair, probes productivity, code quality, security, cost, and success criteria, and adapts to the presenter’s evidence and selected objective. A session is capped at 255 seconds so there is time to make a clear closing ask. The current milestone implements the live rehearsal and event record; scoring and the debrief are a later milestone.
+The app lets one presenter rehearse a two-week AI coding assistant pilot pitch with a busy executive. The executive is concise, skeptical but fair, probes productivity, code quality, security, cost, and success criteria, and adapts to the presenter’s evidence and selected objective. One 300-second experience deadline begins on Start; up to 255 seconds are available for connection and conversation, with 45 seconds reserved for evaluation and final results. The evaluator remains a later milestone and must time out inside that reserve.
 
 The browser is React + TypeScript + Vite. `useReducer` owns the authoritative meeting state. A focused conversation manager wraps the installed Nuance SDK. A same-origin Node endpoint mints short-lived tokens while keeping the Nuance API key server-side. The product is single-user and in-memory: no accounts, database, integrations, or transcript retrieval endpoint.
 
@@ -46,7 +46,7 @@ The UI presents the scenario/objective, executive identity, connection state, me
 
 One state tree contains connection state, meeting phase, objective/focus, current topic, open concerns, completed turns, active partial turn, event log, timing, and user-facing message. The connection enum is `ready | connecting | queued | connected | disconnected | failed`; the meeting phase enum is `setup | initial-pitch | executive-objections | follow-up-discussion | closing-ask | completed | incomplete`.
 
-The reducer owns phase transitions. Structured signals are accepted only when valid for the current phase. An executive conclusion tool signal is pending until a completed, non-interrupted executive turn follows it, and only after the presenter has made a turn in closing ask. An early end, connection loss, refused start, or timeout becomes incomplete. A transcript answer never automatically resolves an objection.
+The reducer owns phase transitions. Structured signals are accepted only when valid for the current phase. An executive conclusion tool signal and completed, non-interrupted executive turn may arrive in either order; both are required after the presenter has made a turn in closing ask. An early end, connection loss, refused start, or conversation deadline becomes incomplete. A transcript answer never automatically resolves an objection. Presenter closing request, delivered context, failed delivery, and executive-confirmed phase are separate states.
 
 ### Conversation manager (`conversation.ts`)
 
@@ -62,7 +62,7 @@ Tool signals are observations of what the executive said or intends, not proof t
 
 ### Transcript and event integrity (`transcript.ts`, `types.ts`)
 
-The assembler buffers user deltas and commits from `session.input_transcript.done`. It accumulates assistant `session.output_transcript.delta` fragments and commits on `session.output_audio.done`, marking interrupted output when indicated. Partial text can be shown separately but is not a completed transcript event. Completed turns carry stable run-scoped IDs, speaker, exact text, completion/interruption flags, and optional replacement reference. Reducer de-duplicates event IDs and replaces a corrected turn only when a valid replacement reference is provided. Starting a new meeting resets run buffers and app state while preserving the selected objective/focus.
+The assembler buffers user deltas and commits from `session.input_transcript.done`. It accumulates assistant `session.output_transcript.delta` fragments and commits on `session.output_audio.done`, preserving `completed`, `interrupted`, and `revised` reasons. Partial text can be shown separately but is not a completed transcript event. Completed turns carry stable run-scoped IDs, speaker, exact text, status, and optional replacement reference. Reducer de-duplicates event IDs and replaces a corrected turn only when a valid replacement reference is provided; the superseded event stays in the log with `supersededByTurnId` so a future evaluator can exclude it. Session termination clears pending fragments and later interface events are ignored. Starting a new meeting creates a new assembler/run namespace while preserving the selected objective/focus.
 
 `MeetingEvent` records have a unique ID, timestamp, speaker, source, type, details, and optional actual text. Sources distinguish SDK observations, executive tool signals, presenter actions, and app-generated events. This record is designed as the evidence foundation for future assessment; it is not itself a score.
 
@@ -155,7 +155,7 @@ flowchart TD
 
 ## Reliability, timing, and recovery
 
-The connection lifecycle is driven by SDK states/events, separate from meeting progression. Repeated Start is ignored during an active start/connection. `queued` is shown when the SDK reports it, and the user can end the attempt. Microphone denial, API/maintenance/capacity errors, missing required tools, connection loss, and disconnect failures receive actionable messages. A user interruption marks a partial assistant response interrupted and does not finish the meeting. Early end and the 255-second cap are incomplete unless the explicit completion rule has already passed. Idle time before Start does not mint a token or request microphone access. Restart clears old handlers, transcript buffers, event IDs, timer anchors, concerns, and pending completion, then requests a new token.
+The connection lifecycle is driven by SDK states/events, separate from meeting progression. Repeated Start is ignored during an active start/connection. `queued` is shown when the SDK reports it, and the user can end the attempt. Microphone denial, API/maintenance/capacity errors, missing required tools, connection loss, and disconnect failures receive actionable messages. A user interruption marks a partial assistant response interrupted and does not finish the meeting. The five-minute deadline starts at Start, including token, connection, and queue time. At 255 seconds, an unfinished conversation is incomplete and the final 45 seconds remain for results. On early completion, the clock continues to the same five-minute deadline. Restart starts a new five-minute experience, clears old handlers and transcript buffers, and requests a new token.
 
 ## Proposed next-milestone evaluation mechanism
 

@@ -15,7 +15,7 @@ import {
 } from "@nuancelabs/js-sdk";
 import { focusContext, objectiveContext } from "./persona.js";
 import { createTranscriptAssembler } from "./transcript.ts";
-import { canApplyMeetingSignal, MEETING_LIMIT_SECONDS } from "./meeting-state.ts";
+import { canApplyMeetingSignal, EVALUATION_RESERVE_SECONDS, EXPERIENCE_LIMIT_SECONDS } from "./meeting-state.ts";
 import type { DiagnosticEntry, MeetingAction, MeetingEvent, MeetingObjective, MeetingSignal, MeetingState, NuanceInterfaceEvent, ObjectionArea } from "./types.ts";
 
 type Dispatch = (action: MeetingAction) => void;
@@ -54,9 +54,14 @@ export class ConversationManager {
   private unsubscribeInterface: (() => void) | null = null;
   private unsubscribeTools: (() => void) | null = null;
   private starting = false;
+  private toolCallsInFlight = 0;
+  private pendingEndReason: "close_requested" | "time-limit" | null = null;
+  private contextQueue: Promise<void> = Promise.resolve();
+  private closingAttempted = false;
   private endRequested = false;
   private endReasonOverride: string | null = null;
   private sessionStarted = false;
+  private runEnded = false;
   private disposed = false;
   private video: HTMLVideoElement | null = null;
   private audio: HTMLAudioElement | null = null;
@@ -93,40 +98,41 @@ export class ConversationManager {
 
   async start(): Promise<void> {
     if (this.disposed || this.starting) return;
+    const requestedAt = Date.now();
     this.starting = true;
     const previous = this.current;
-    if (previous && ["connecting", "connected", "queued"].includes(previous.state)) {
-      if (!["completed", "incomplete"].includes(this.getState().phase)) {
+    const previousIsActive = Boolean(previous && ["connecting", "connected", "queued"].includes(previous.state));
+    if (previousIsActive && !["completed", "incomplete"].includes(this.getState().phase)) {
         this.starting = false;
         return;
-      }
-      try { await previous.disconnect(); }
-      catch {
-        this.starting = false;
-        this.dispatch({ type: "FAILED", message: "The previous meeting did not close cleanly. Please try again." });
-        return;
-      }
     }
     this.runId = `run-${uuid()}`;
     this.eventSequence = 0;
     this.endRequested = false;
+    this.pendingEndReason = null;
+    this.contextQueue = Promise.resolve();
+    this.closingAttempted = false;
     this.endReasonOverride = null;
     this.sessionStarted = false;
+    this.runEnded = false;
     this.processedToolCallIds.clear();
     this.sentTimeCues.clear();
     this.focus = this.getState().focus;
     this.transcript = createTranscriptAssembler(
       (turn) => this.dispatch({ type: "TURN_PARTIAL", turn }),
       (turn) => {
-        const event: MeetingEvent = this.makeEvent(turn.speaker === "user" ? "presenter" : "executive", "sdk", "transcript-turn-completed", { interrupted: turn.interrupted, completed: turn.completed }, turn.text, turn.id);
+        const event: MeetingEvent = this.makeEvent(turn.speaker === "user" ? "presenter" : "executive", "sdk", "transcript-turn-completed", { turnId: turn.id, status: turn.status, interrupted: turn.interrupted, completed: turn.completed, replacesEventId: turn.replacesEventId }, turn.text, turn.id);
         this.dispatch({ type: "TURN_COMPLETED", turn, event });
       },
       `${this.runId}:transcript:`,
     );
     this.clearSubscriptions();
-    this.dispatch({ type: "START_REQUESTED", sessionId: this.runId });
+    this.current = null;
+    this.detachTracks();
+    this.dispatch({ type: "START_REQUESTED", sessionId: this.runId, at: requestedAt });
 
     try {
+      if (previousIsActive && previous) await previous.disconnect();
       const conversation = this.factory({
         token: async () => {
           const response = await fetch("/api/nuance-token", { method: "POST" });
@@ -140,7 +146,7 @@ export class ConversationManager {
           return (payload as { token: string }).token;
         },
         mediaDevices: { cameraEnabled: false },
-        maxSessionSeconds: MEETING_LIMIT_SECONDS,
+        maxSessionSeconds: EXPERIENCE_LIMIT_SECONDS,
       });
       this.current = conversation;
       this.unsubscribeChange = conversation.onChange((event) => this.onChange(conversation, event));
@@ -151,6 +157,9 @@ export class ConversationManager {
         this.dispatch({ type: "FAILED", message: "The service ended before the meeting started. This run is incomplete; try again." });
       }
     } catch (error) {
+      this.runEnded = true;
+      this.transcript.clear();
+      this.dispatch({ type: "CLEAR_PARTIAL" });
       if (!this.disposed) this.dispatch({ type: "FAILED", message: friendlyError(error) });
     } finally {
       this.starting = false;
@@ -171,24 +180,61 @@ export class ConversationManager {
   }
 
   async requestClosing(): Promise<boolean> {
-    if (!canApplyMeetingSignal(this.getState(), { kind: "closing" })) return false;
-    const event = this.makeEvent("presenter", "presenter", "closing-requested", {});
-    this.dispatch({ type: "REQUEST_CLOSING", event });
+    const state = this.getState();
+    if (this.closingAttempted || (state.closingSync !== "idle" && state.closingSync !== "failed") || !canApplyMeetingSignal(state, { kind: "closing" })) return false;
     const conversation = this.current;
-    if (!conversation || conversation.state !== "connected") return false;
+    if (!conversation || conversation.state !== "connected" || !this.sessionStarted) return false;
+    this.closingAttempted = true;
+    const requested = this.makeEvent("presenter", "presenter", "closing-requested", {});
+    const requestId = requested.id;
+    this.dispatch({ type: "CLOSING_REQUESTED", requestId, event: requested });
+    const content = "The presenter asks to move toward the closing discussion. Acknowledge this and request their clear decision or next-step ask; do not end the meeting yet.";
     try {
-      const content = "The presenter asks to move toward the closing discussion. Acknowledge this and request their clear decision or next-step ask; do not end the meeting yet.";
-      this.recordDiagnostic("outgoing", "persona-context", "Closing request sent to Nuance", { channel: "instructions", content });
-      await conversation.append("instructions", content);
+      const sent = await this.sendAppContext(content, conversation, "Closing request sent to Nuance");
+      if (!sent) throw new Error("The closing request could not be delivered.");
+      const event = this.makeEvent("system", "application", "closing-context-delivered", { requestId });
+      this.dispatch({ type: "CLOSING_SYNC_SUCCEEDED", requestId, event });
       return true;
-    } catch { return false; }
+    } catch {
+      this.closingAttempted = false;
+      const message = conversation.state === "connected" ? "The closing request did not reach Alex. Check the connection, then retry." : "The connection ended before the closing request reached Alex. Restart the meeting before retrying.";
+      const event = this.makeEvent("system", "application", "closing-context-failed", { requestId, connection: conversation.state });
+      this.dispatch({ type: "CLOSING_SYNC_FAILED", requestId, message, event });
+      return false;
+    }
+  }
+
+  async updateTimeBudget(conversationSecondsRemaining: number): Promise<void> {
+    const cues: Array<[number, string]> = [
+      [180, "About three minutes remain in the conversation budget. Continue naturally, then leave time for a clear closing ask."],
+      [120, "About two minutes remain before the conversation window closes. Start moving toward a decision and closing ask soon."],
+      [60, "About one minute remains in the conversation window. Keep this concise and ask for a clear next step now."],
+      [30, "About 30 seconds remain in the conversation window. Give one concise final response and close honestly."],
+    ];
+    for (const [threshold, text] of cues) {
+      if (conversationSecondsRemaining <= threshold && !this.sentTimeCues.has(threshold)) {
+        const conversation = this.current;
+        if (!conversation || conversation.state !== "connected" || !this.sessionStarted) return;
+        this.sentTimeCues.add(threshold);
+        this.recordDiagnostic("outgoing", "persona-time-context", "Experience deadline reminder sent", { conversationSecondsRemaining, threshold });
+        try { await conversation.append("thinking", text); } catch { /* A remaining-time reminder is best effort. */ }
+        return;
+      }
+    }
   }
 
   async end(reason: "close_requested" | "time-limit" = "close_requested"): Promise<void> {
+    if (this.toolCallsInFlight > 0) {
+      this.pendingEndReason = reason;
+      return;
+    }
     const conversation = this.current;
     if (!conversation || !["connecting", "connected", "queued"].includes(conversation.state)) return;
     this.endRequested = reason === "close_requested";
     this.endReasonOverride = reason;
+    this.runEnded = true;
+    this.transcript.clear();
+    this.dispatch({ type: "CLEAR_PARTIAL" });
     this.detachTracks();
     try { await conversation.disconnect(); }
     catch {
@@ -209,15 +255,18 @@ export class ConversationManager {
     if (old) void old.disconnect().catch(() => {});
   }
 
-  private async sendAppContext(content: string): Promise<boolean> {
-    const conversation = this.current;
-    if (!conversation || conversation.state !== "connected" || !this.sessionStarted) return false;
-    try {
-      this.recordDiagnostic("outgoing", "persona-context", "Application context sent to Nuance", { channel: "instructions", content });
-      await conversation.append("instructions", content, { whileSpeaking: "finish" });
-      return true;
-    }
-    catch { return false; }
+  private async sendAppContext(content: string, conversation = this.current, label = "Application context sent to Nuance"): Promise<boolean> {
+    if (!conversation) return false;
+    const result = this.contextQueue.then(async () => {
+      if (this.disposed || this.current !== conversation || conversation.state !== "connected" || !this.sessionStarted) return false;
+      this.recordDiagnostic("outgoing", "persona-context", label, { channel: "instructions", content });
+      try {
+        await conversation.append("instructions", content, { whileSpeaking: "finish" });
+        return true;
+      } catch { return false; }
+    });
+    this.contextQueue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   private onChange(conversation: Conversation, event: ConversationEvent): void {
@@ -225,28 +274,29 @@ export class ConversationManager {
     this.recordDiagnostic("incoming", "sdk-lifecycle", `Nuance lifecycle event: ${event.type}`, { eventType: event.type, ...(event.type === "state-changed" ? { state: event.state } : {}), ...(event.type === "session-ended" ? { reason: event.reason, endReason: event.endReason } : {}), ...(event.type === "time-remaining" ? { secondsRemaining: event.secondsRemaining } : {}) });
     if (event.type === "tracks-changed") this.attachTracks(conversation);
     if (event.type === "state-changed") {
+      if (event.state === "disconnected" || event.state === "failed") {
+        this.runEnded = true;
+        this.transcript.clear();
+        this.dispatch({ type: "CLEAR_PARTIAL" });
+      }
       const log = this.makeEvent("system", "sdk", "connection-state-changed", { sdkState: event.state });
       this.dispatch({ type: "SDK_STATE", state: event.state, event: log });
     } else if (event.type === "session-ended") {
+      this.runEnded = true;
+      this.transcript.clear();
+      this.dispatch({ type: "CLEAR_PARTIAL" });
       this.detachTracks();
       const reason = this.endReasonOverride ?? event.reason;
       const log = this.makeEvent("system", "sdk", "session-ended", { reason, endReason: event.endReason, message: event.message });
       this.dispatch({ type: "SESSION_ENDED", reason, userInitiated: this.endRequested, event: log });
     } else if (event.type === "time-remaining") {
       const log = this.makeEvent("system", "sdk", "time-remaining", { seconds: event.secondsRemaining });
-      this.dispatch({ type: "TIME_REMAINING", seconds: event.secondsRemaining, at: Date.now(), event: log });
-      for (const threshold of [120, 60, 30, 15]) {
-        if (event.secondsRemaining <= threshold && !this.sentTimeCues.has(threshold)) {
-          this.sentTimeCues.add(threshold);
-          void conversation.append("thinking", `About ${threshold} seconds remain in the meeting. Keep the next response concise and protect time for a clear closing ask.`).catch(() => {});
-          break;
-        }
-      }
+      this.dispatch({ type: "TIME_REMAINING", seconds: event.secondsRemaining, event: log });
     }
   }
 
   private onInterfaceEvent(conversation: Conversation, event: NuanceInterfaceEvent): void {
-    if (this.disposed || this.current !== conversation) return;
+    if (this.disposed || this.current !== conversation || this.runEnded) return;
     const eventType = String(event.type);
     this.recordDiagnostic("incoming", "sdk-interface", `Nuance interface event: ${eventType}`, {
       eventType,
@@ -257,14 +307,25 @@ export class ConversationManager {
       ...(event.error && typeof event.error === "object" ? { errorCode: (event.error as { code?: unknown }).code ?? null } : {}),
     });
     this.transcript.handle(event);
+    if (event.type === "session.closed") {
+      this.runEnded = true;
+      this.transcript.clear();
+      this.dispatch({ type: "CLEAR_PARTIAL" });
+      return;
+    }
     if (event.type === "session.started") {
       this.sessionStarted = true;
+      const state = this.getState();
+      if (state.phase === "incomplete" || state.experienceExpired || (state.conversationDeadlineAt !== null && Date.now() >= state.conversationDeadlineAt)) {
+        void conversation.disconnect().catch(() => {});
+        return;
+      }
       const started = this.makeEvent("system", "sdk", "session-started", { proposalContext: this.getState().proposalContext });
       this.dispatch({ type: "SESSION_STARTED", event: started, at: Date.now() });
       void (async () => {
         try {
-          const state = this.getState();
-          await conversation.append("thinking", `${objectiveContext(state.objective)} Proposal: ${state.proposalContext} Initial focus: ${focusContext(this.focus)} The meeting must conclude within ${Math.ceil(MEETING_LIMIT_SECONDS / 60)} minutes.`);
+          const liveState = this.getState();
+          await conversation.append("thinking", `${objectiveContext(liveState.objective)} Proposal: ${liveState.proposalContext} Initial focus: ${focusContext(this.focus)} The full experience began when Start was pressed. The conversation window has about ${liveState.conversationRemainingSeconds} seconds remaining, followed by a reserved ${EVALUATION_RESERVE_SECONDS}-second results window. Keep the discussion natural and make a timely closing ask.`);
           await conversation.sendInterfaceEvent({ type: "response.create", response: { instructions: "Open in one concise sentence by inviting the presenter to pitch the two-week AI coding assistant pilot and its expected benefit." } });
         } catch (error) {
           if (!this.disposed) this.dispatch({ type: "SET_MESSAGE", message: `Connected, but the executive could not be prompted: ${friendlyError(error)}` });
@@ -280,6 +341,20 @@ export class ConversationManager {
   private async handleToolCall(conversation: Conversation, call: ToolCall): Promise<void> {
     if (this.disposed || this.current !== conversation || this.processedToolCallIds.has(call.callId)) return;
     this.processedToolCallIds.add(call.callId);
+    this.toolCallsInFlight += 1;
+    try {
+      await this.processToolCall(conversation, call);
+    } finally {
+      this.toolCallsInFlight -= 1;
+      if (this.toolCallsInFlight === 0 && this.pendingEndReason !== null) {
+        const reason = this.pendingEndReason;
+        this.pendingEndReason = null;
+        await this.end(reason);
+      }
+    }
+  }
+
+  private async processToolCall(conversation: Conversation, call: ToolCall): Promise<void> {
     const args = call.arguments ?? {};
     this.recordDiagnostic("incoming", "persona-tool-call", `Executive called ${call.name}`, { callId: call.callId, tool: call.name, arguments: safeDetails(args) as Record<string, unknown> });
     let signal: MeetingSignal | null = null;

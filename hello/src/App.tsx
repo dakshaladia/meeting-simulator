@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { ConversationManager } from "./conversation.ts";
-import { INITIAL_STATE, MEETING_LIMIT_SECONDS, meetingReducer } from "./meeting-state.ts";
+import { completedTranscriptCount } from "./transcript.ts";
+import { CONVERSATION_BUDGET_SECONDS, EVALUATION_RESERVE_SECONDS, EXPERIENCE_LIMIT_SECONDS, INITIAL_STATE, meetingReducer } from "./meeting-state.ts";
 import type { DiagnosticEntry, MeetingObjective, MeetingPhase, ObjectionArea } from "./types.ts";
 
 const focusLabels: Record<ObjectionArea, string> = { productivity: "Productivity", quality: "Code quality", security: "Security", cost: "Cost", "success-criteria": "Success criteria" };
@@ -21,19 +22,20 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticEntry[]>([]);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const contextSyncSequence = useRef(0);
   const [manager] = useState(() => new ConversationManager(dispatch, () => stateRef.current, undefined, (entry) => {
     if (import.meta.env.DEV) setDiagnostics((current) => [...current.slice(-249), entry]);
   }));
   const lastState = useRef({ connection: state.connection, phase: state.phase, objective: state.objective, focus: state.focus, topic: state.currentTopic, concerns: state.concerns.length, turns: state.turns.length });
   const videoElement = useRef<HTMLVideoElement | null>(null);
   const audioElement = useRef<HTMLAudioElement | null>(null);
-  const timeEndSent = useRef(false);
+  const conversationEndSent = useRef(false);
 
   useEffect(() => {
     manager.activate();
     return () => manager.dispose();
   }, [manager]);
-  useEffect(() => { timeEndSent.current = false; }, [state.sessionId]);
+  useEffect(() => { conversationEndSent.current = false; }, [state.sessionId]);
   useEffect(() => {
     const next = { connection: state.connection, phase: state.phase, objective: state.objective, focus: state.focus, topic: state.currentTopic, concerns: state.concerns.length, turns: state.turns.length };
     const previous = lastState.current;
@@ -46,16 +48,22 @@ export default function App() {
     }
   }, [state.connection, state.phase, state.objective, state.focus, state.currentTopic, state.concerns.length, state.turns.length]);
   useEffect(() => {
-    if (state.startedAt === null || state.phase === "completed" || state.phase === "incomplete") return;
+    if (state.experienceStartedAt === null || state.experienceExpired) return;
     const timer = window.setInterval(() => dispatch({ type: "CLOCK_TICK", now: Date.now() }), 1000);
     return () => window.clearInterval(timer);
-  }, [manager, state.phase, state.startedAt]);
+  }, [manager, state.experienceStartedAt, state.experienceExpired]);
   useEffect(() => {
-    if (state.startedAt !== null && state.remainingSeconds === 0 && !timeEndSent.current && state.phase !== "completed" && state.phase !== "incomplete") {
-      timeEndSent.current = true;
+    if (state.conversationRemainingSeconds === 0 && !conversationEndSent.current && state.phase !== "completed" && state.connection !== "disconnected" && state.connection !== "failed") {
+      conversationEndSent.current = true;
       void manager.end("time-limit");
     }
-  }, [manager, state.phase, state.remainingSeconds, state.startedAt]);
+  }, [manager, state.phase, state.connection, state.conversationRemainingSeconds]);
+  useEffect(() => { void manager.updateTimeBudget(state.conversationRemainingSeconds); }, [manager, state.conversationRemainingSeconds]);
+  useEffect(() => {
+    if (state.phase === "completed" && ["connected", "connecting", "queued"].includes(state.connection)) {
+      void manager.end();
+    }
+  }, [manager, state.phase, state.connection]);
 
   const videoRef = useCallback((element: HTMLVideoElement | null) => {
     videoElement.current = element;
@@ -67,30 +75,33 @@ export default function App() {
   }, [manager]);
 
   const setFocus = (focus: ObjectionArea) => {
+    const sequence = ++contextSyncSequence.current;
     void manager.changeFocus(focus).then((synced) => {
-      if (!synced && stateRef.current.connection === "connected") {
+      if (!synced && sequence === contextSyncSequence.current && stateRef.current.connection === "connected") {
         dispatch({ type: "SET_MESSAGE", message: "Focus changed on screen, but its update did not reach the executive. Try selecting it again." });
       }
     });
   };
   const setObjective = (objective: MeetingObjective) => {
+    const sequence = ++contextSyncSequence.current;
     void manager.changeObjective(objective).then((synced) => {
-      if (!synced && stateRef.current.connection === "connected") {
+      if (!synced && sequence === contextSyncSequence.current && stateRef.current.connection === "connected") {
         dispatch({ type: "SET_MESSAGE", message: "Objective changed on screen, but its update did not reach the executive. Try changing it again." });
       }
     });
   };
 
-  const remaining = state.startedAt === null ? MEETING_LIMIT_SECONDS : state.remainingSeconds;
+  const remaining = state.experienceStartedAt === null ? EXPERIENCE_LIMIT_SECONDS : state.remainingSeconds;
+  const completedTurnCount = completedTranscriptCount(state.turns);
   const active = state.connection === "connected" || state.connection === "connecting" || state.connection === "queued";
-  const canClose = ["initial-pitch", "executive-objections", "follow-up-discussion"].includes(state.phase) && state.connection === "connected";
+  const canClose = ["initial-pitch", "executive-objections", "follow-up-discussion"].includes(state.phase) && state.connection === "connected" && (state.closingSync === "idle" || state.closingSync === "failed");
 
   return (
     <main className="page-shell">
       <header className="page-header">
-        <div><p className="eyebrow">Meeting rehearsal · 4:15 meeting / 0:45 debrief reserve</p><h1>Two-week AI coding assistant pilot</h1>
+        <div><p className="eyebrow">Five-minute experience · {Math.floor(CONVERSATION_BUDGET_SECONDS / 60)}:{String(CONVERSATION_BUDGET_SECONDS % 60).padStart(2, "0")} conversation / {String(EVALUATION_RESERVE_SECONDS).padStart(2, "0")}s results reserve</p><h1>Two-week AI coding assistant pilot</h1>
           <p className="intro">Pitch a limited engineering pilot to Alex, a busy executive. The discussion follows your evidence and the concerns Alex actually raises.</p></div>
-        <div className="timer" aria-label={`${clock(state.elapsedSeconds)} elapsed, ${clock(remaining)} remaining`}><span>Remaining</span><strong>{clock(remaining)}</strong><small>{clock(state.elapsedSeconds)} elapsed</small></div>
+        <div className="timer" aria-label={`${clock(state.elapsedSeconds)} elapsed, ${clock(remaining)} experience time remaining`}><span>Experience remaining</span><strong>{clock(remaining)}</strong><small>{clock(state.elapsedSeconds)} elapsed · {state.phase === "completed" || state.phase === "incomplete" ? `results reserve ${clock(remaining)}` : `conversation ${clock(state.conversationRemainingSeconds)}`}</small></div>
       </header>
 
       <div className="meeting-grid">
@@ -101,7 +112,9 @@ export default function App() {
             <button type="button" onClick={() => void manager.start()} disabled={active || state.phase === "closing-ask"}>
               {state.phase === "setup" ? "Start meeting" : "Start a new meeting"}
             </button>
-            <button type="button" className="secondary" onClick={() => void manager.requestClosing()} disabled={!canClose}>Move to closing ask</button>
+            <button type="button" className="secondary" onClick={() => void manager.requestClosing()} disabled={!canClose}>
+              {state.closingSync === "sending" ? "Sending closing request…" : state.closingSync === "failed" ? "Retry closing request" : state.closingSync === "delivered" ? "Waiting for Alex to confirm…" : state.closingSync === "confirmed" ? "Closing discussion confirmed" : "Move to closing ask"}
+            </button>
             <button type="button" className="quiet" onClick={() => void manager.end()} disabled={!active}>End meeting</button>
           </div>
           <p className="status" role="status" aria-live="polite">{state.message}</p>
@@ -132,10 +145,10 @@ export default function App() {
       </div>
 
       <section className="card transcript-card" aria-label="Conversation transcript">
-        <div className="section-heading"><h2>Live transcript</h2><span>{state.turns.length} completed turns</span></div>
+        <div className="section-heading"><h2>Live transcript</h2><span>{completedTurnCount} completed · {state.turns.length - completedTurnCount} interrupted/revised/unfinished</span></div>
         {state.activeTurn?.text && <p className={`turn turn-${state.activeTurn.speaker} partial`}><strong>{state.activeTurn.speaker === "assistant" ? "Alex" : "You"}</strong>: {state.activeTurn.text} <small>Listening…</small></p>}
         {state.turns.length ? <div className="transcript">{state.turns.map((turn) => <p key={turn.id} className={`turn turn-${turn.speaker}`}>
-          <strong>{turn.speaker === "assistant" ? "Alex" : "You"}</strong>{turn.interrupted ? " (interrupted)" : ""}: {turn.text}
+          <strong>{turn.speaker === "assistant" ? "Alex" : "You"}</strong>{turn.status !== "completed" ? ` (${turn.status})` : ""}: {turn.text}
         </p>)}</div> : !state.activeTurn?.text && <p className="empty">Completed transcript turns will appear here. Partial speech is shown separately and is not treated as a completed turn.</p>}
       </section>
 
