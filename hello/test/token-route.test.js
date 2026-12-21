@@ -38,14 +38,71 @@ test("token handler rejects cross-origin and missing-key requests", async () => 
   await handler({ method: "POST", headers: { host: "app.test", origin: "https://elsewhere.test" } }, cross);
   assert.equal(cross.status, 403);
   const missing = responseCapture();
-  await handler({ method: "POST", headers: { host: "app.test" } }, missing);
+  await handler({ method: "POST", headers: valid }, missing);
   assert.equal(missing.status, 500);
 });
 
 test("token handler reports an upstream refusal without exposing token details", async () => {
   const handler = createTokenHandler({ apiKey: "key", fetchImpl: async () => ({ ok: false, status: 503, text: async () => "private upstream detail" }) });
   const response = responseCapture();
-  await handler({ method: "POST", headers: {} }, response);
-  assert.equal(response.status, 502);
+  await handler({ method: "POST", headers: valid }, response);
+  assert.equal(response.status, 503);
   assert.doesNotMatch(response.body, /private upstream detail/);
+});
+
+const valid = { host: "local.test", origin: "http://local.test" };
+
+async function post(handler, headers = valid) {
+  const response = responseCapture();
+  await handler({ method: "POST", headers }, response);
+  assert.equal(response.headers["Cache-Control"], "no-store");
+  return response;
+}
+
+test("rejects absent origin, cross-site metadata and nonempty bodies before minting", async () => {
+  let calls = 0;
+  const handler = createTokenHandler({ apiKey: "secret", fetchImpl: () => calls++ });
+  assert.equal((await post(handler, {})).status, 403);
+  assert.equal((await post(handler, { ...valid, "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await post(handler, { ...valid, "content-length": "1" })).status, 413);
+  assert.equal(calls, 0);
+});
+
+test("limits starts despite spoofed forwarding headers and resets after a minute", async () => {
+  let time = 0;
+  const handler = createTokenHandler({ apiKey: "secret", now: () => time, vercel: false,
+    fetchImpl: async () => Response.json({ token: "session", warnings: ["private"] }) });
+  for (let i = 0; i < 8; i++) {
+    const response = await post(handler, { ...valid, "x-forwarded-for": String(i) });
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(response.body, /private/);
+  }
+  const blocked = await post(handler);
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers["Retry-After"], 60);
+  time = 60000;
+  assert.equal((await post(handler)).status, 200);
+});
+
+test("bounds concurrency, aborts stuck fetches and releases slots", async () => {
+  const handler = createTokenHandler({ apiKey: "secret", timeoutMs: 15,
+    fetchImpl: (_, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", reject)) });
+  const pending = Array.from({ length: 4 }, () => post(handler));
+  assert.equal((await post(handler)).status, 429);
+  for (const response of await Promise.all(pending)) assert.equal(response.status, 504);
+  assert.equal((await post(handler)).status, 504);
+});
+
+test("redacts failures and carries capacity retry delay", async () => {
+  for (const [fetchImpl, status] of [
+    [async () => { throw Error("private"); }, 502],
+    [async () => Response.json({ token: "private" }), 502],
+    [async () => new Response("private", { status: 401 }), 502],
+    [async () => new Response("private", { status: 429, headers: { "Retry-After": "17" } }), 503],
+  ]) {
+    const response = await post(createTokenHandler({ apiKey: "private", fetchImpl }));
+    assert.equal(response.status, status);
+    assert.doesNotMatch(response.body, /private/);
+    if (status === 503) assert.equal(response.headers["Retry-After"], 17);
+  }
 });
