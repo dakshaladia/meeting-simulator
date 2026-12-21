@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: meeting-simulator
+    runtime: node
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NUANCE_API_KEY
+        sync: false
