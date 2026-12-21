@@ -27,7 +27,7 @@ npm run build
 npm start
 ```
 
-`npm start` reads `.env` locally when present and uses the host's environment variables in production. The server listens on `PORT` (default 3000) and exposes `/healthz` for health checks. The planned production target is a Render Node Web Service with build command `npm ci && npm run build` and start command `npm start`.
+`npm start` reads `.env` locally when present and uses the host's environment variables in production. The server listens on `PORT` (default 3000) and exposes `/healthz` for health checks. For the Vercel build and Node functions, see [deployment instructions](../DEPLOYMENT.md).
 
 ## Checks
 

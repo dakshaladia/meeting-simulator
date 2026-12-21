@@ -1,10 +1,10 @@
 # Nuance Live developer experience
 
-Two integration questions took investigation with JavaScript SDK 0.37.1. Both came up during closing. We did not measure separate time costs.
+Two issues stood out while integrating the closing exchange with JavaScript SDK 0.37.1.
 
 ## 1. When is the last answer finished?
 
-Our first reducer expected the delegated conclusion call before `session.output_audio.done`. We had to inspect the SDK event path to determine whether we could rely on that sequence. A final response arriving first could leave the screen waiting indefinitely. We now test both sequences and interruption separately. This was an application assumption, not an observed provider outage.
+Our first reducer expected the delegated conclusion call before `session.output_audio.done`. We had to inspect the SDK event path to determine whether we could rely on that sequence. A final response arriving first could leave the screen waiting indefinitely. We now test both sequences and interruption separately. The ordering assumption was ours.
 
 **Suggested fix.** Add a closing example to the SDK event reference with two side-by-side traces showing tool-first and audio-first delivery. Mark which events establish completion, how interrupted audio is represented and when it is safe to disconnect after sending a tool result.
 
