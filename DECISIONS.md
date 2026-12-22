@@ -2,24 +2,52 @@ Live link: https://meeting-simulator-three.vercel.app/
 Passcode: None
 Demo: Recording pending
 
-# Executive Meeting Rehearsal
+# Meeting Simulator
 
-**Why rehearse live?** We chose a live rehearsal outside the three suggested tracks. Pitch an idea to Alex, a skeptical executive, then ask for a decision. The hard part is recovering when someone challenges your best claim. Seeing Alex take the floor helps you decide when to wait or interrupt. Speaking forces you to correct yourself in the moment. A thoughtful refusal can be a useful ending.
+**Why I built this**
 
-**How the room works.** A server route exchanges the private key for a Nuance Live session token. The JavaScript SDK handles microphone input and Alex’s video and audio. The page sends proposal, objective and focus changes through conversation context. Delegated tools let Alex raise concerns, signal a closing exchange and offer feedback. React renders the phase, concerns and debrief from a TypeScript reducer.
+Pitching an idea to someone is very different from preparing a pitch on your own. You need to respond to unexpected questions, defend your reasoning and communicate clearly under pressure.
 
-**Three choices and costs**
+I wanted to build a space where people could practice these conversations before having them in real life. Users can bring any proposal, define their objective and pitch it to Alex, a skeptical AI executive who challenges their assumptions and makes a decision based on the conversation.
 
-1. Keep the connection and meeting states separate. A dropped call cannot count as a decision. We have to handle more event sequences and reset paths.
-2. Start one five-minute clock at the button press. Queuing and permissions consume pitch time. Even the eight-second allowance for late transcript evidence ends at that deadline.
-3. Ask Alex for feedback in the same conversation. This preserves the executive’s perspective but makes the assessment subjective and optional. We check quotes against completed turns and retain meeting facts if the assessment is unusable.
+Unlike a text chatbot, a live persona introduces the social dynamics of a real meeting. Users need to listen, recognize conversational cues, handle interruptions and think on their feet. This makes voice and facial presence central to the experience.
 
-**A mistake we caught.** Our agent assumed the conclusion tool would arrive before the final spoken turn. Reverse the order and a valid meeting could stick in closing. The reducer now remembers either event until the other arrives. Tests cover both orders and reject an interrupted final turn.
+**Technical implementation**
 
-**Release and recovery.** Vercel is configured to build Vite from `hello/`, serve `dist` and run token minting in a Node function with the key in production secrets. The build embeds the first eight Git characters. Compare the public footer with the submitted commit and test a call before freezing the release. For a bad release, roll back to the last healthy Vercel deployment, verify health, revision and voice, then restore submission parity.
+The application uses React, TypeScript, Vite and the Nuance Live JavaScript SDK. The backend generates temporary session tokens without exposing the API key to the browser.
 
-**Left out.** We intentionally skip presenter video and body-language scoring.
+The application and Alex share state in both directions. Changes to the user's objective or discussion focus are communicated to Alex. In return, structured tool calls allow Alex to raise objections, guide meeting progress and communicate a decision. A TypeScript reducer manages these state transitions.
 
-**Another week.** Let presenters retry one challenged claim and compare their two spoken answers alongside the evidence Alex cited.
+The entire experience is bounded by five minutes, starting when the user clicks Start.
 
-**Time.** About 4.5 hours.
+**Three decisions and tradeoffs**
+
+1. **Flexible conversation with predictable application state.** Rather than giving Alex a predefined script, I wanted the conversation to evolve based on the user's responses. Structured tool calls and a deterministic reducer allow the model to behave dynamically without giving it unrestricted control over application state. This requires additional event handling but makes the experience more reliable.
+
+2. **Use Alex for feedback instead of a separate evaluator.** Alex already understands the proposal, objections and responses from the meeting. Reusing the existing conversation avoids another API dependency and additional evaluation latency. The tradeoff is that the assessment is subjective and may be incomplete. Supporting quotations are validated against the transcript, and verified meeting facts remain available even when feedback is missing.
+
+3. **Prioritize conversation over analytics.** I kept the live persona at the center of the experience instead of introducing continuous performance scores or an elaborate dashboard. The interface surfaces relevant objections and meeting progress, while detailed feedback is reserved for the end. This provides less immediate coaching but creates a more natural rehearsal experience.
+
+**A mistake I encountered**
+
+During development, the coding agent assumed that the conclusion tool would always arrive before the final spoken response. This could leave the meeting stuck in the closing state when the events arrived in reverse order.
+
+I addressed this by tracking both events independently. Automated tests cover both event orders and interrupted final responses.
+
+**Deployment and recovery**
+
+The application is hosted on Vercel, with a serverless function handling Nuance session token generation. The API key is stored in environment variables. The application displays its Git commit hash to identify the deployed version.
+
+If a deployment fails, I can restore the previous working version through Vercel and verify the application, token endpoint and live conversation before releasing a corrected version.
+
+**What I intentionally left out**
+
+I chose not to introduce presenter video or body language scoring. These would add complexity and potentially unreliable assessments. I wanted the feedback to focus on what the user actually communicated.
+
+**What I would build with another week**
+
+I would introduce a practice loop where users can revisit a specific objection, try a different response and compare their attempts. I would also conduct more user testing to improve conversational realism, feedback quality and reliability across different types of proposals.
+
+**Time spent**
+
+Approximately 4.5 hours.
