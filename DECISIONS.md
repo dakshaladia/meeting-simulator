@@ -1,6 +1,6 @@
 Live link: https://meeting-simulator-three.vercel.app/
 Passcode: None
-Demo: Recording pending
+Demo: https://youtu.be/eHJah2md_zY
 
 # Meeting Simulator
 
