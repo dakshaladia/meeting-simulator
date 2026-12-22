@@ -1695,6 +1695,10 @@ All 79 integrated tests passed. The documented install and startup commands also
 
 I found your 4.5-hour entry in `DECISIONS.md` and preserved it. The demo is the only missing submission file I’m aware of. I’ll commit the documentation now and verify a repository ZIP separately from the recording.
 
+### Assistant · 2026-12-21T23:56:47.940Z
+
+The ZIP test caught a dangling Git reference after removing the clone’s remote. I corrected the packaging commands and verified that the extracted archive passes `git fsck` and matches `main`. I’ll commit that correction and rebuild the ZIP.
+
 ## Independent engineering review · 2026-12-21T23:42:14.134Z
 
 ### User · 2026-12-21T23:42:14.134Z

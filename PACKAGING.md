@@ -8,6 +8,7 @@ For a local recording, first run `export DEMO_MP4="/absolute/path/to/demo.mp4"`.
 set -eu
 stage=$(mktemp -d)
 git clone --no-local --single-branch --no-tags --branch main . "$stage/repo"
+git -C "$stage/repo" remote set-head origin --delete
 git -C "$stage/repo" remote remove origin
 cd "$stage/repo"
 git fsck --full
